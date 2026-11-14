@@ -1426,14 +1426,18 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
             continue;
         }
         if (patch.dlss_quality) {
+            // DLSS's quality picks the scale when DLSS is on; otherwise FSR's render resolution.
 #ifdef EGLANTINE_STREAMLINE
+            const auto scale = Settings::values.nvidia_dlss.GetValue()
+                                   ? Settings::OcarinaDlssRenderScale()
+                                   : Settings::OcarinaFsrRenderScale();
+#else
+            const auto scale = Settings::OcarinaFsrRenderScale();
+#endif
             const auto max_resolution =
                 std::ranges::find(BUILTIN_PATCHES, MAX_RESOLUTION_NAME, &BuiltinPatch::name);
-            const bool wanted = Settings::OcarinaDlssRenderScale() == patch.dlss_quality &&
-                                IsBuiltinEnabled(*max_resolution, disabled);
-#else
-            constexpr bool wanted = false;
-#endif
+            const bool wanted =
+                scale == patch.dlss_quality && IsBuiltinEnabled(*max_resolution, disabled);
             if (!wanted) {
                 continue;
             }
