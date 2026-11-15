@@ -6264,9 +6264,15 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
     const bool target_1440p = target.size.width == 2560 && target.size.height == 1440;
     // At the DLSS Performance render scale (1920x1080) the game upscales to 2560x1440 with its
     // 3/4 pass instead (QuincyForbes' f7d0938b5b). The scale is the one the game started with,
-    // whatever quality is chosen since.
-    const bool pass_1440p = target_1440p && (pass == OneToOne || pass == Scaled ||
-                                             (pass == ThreeQuarter && oot_performance_scale));
+    // whatever quality is chosen since. OutputGame (E47) leaves that pass to the game's own
+    // chain instead: FSR reconstructs 1080p -> 1440p straight into the game's 1440p target and
+    // the game's later passes run as usual, with no linear stretch to the 4K composite.
+    const bool game_pass_output =
+        Settings::values.ocarina_fsr_output.GetValue() == Settings::OcarinaFsrOutput::OutputGame;
+    const bool pass_1440p =
+        target_1440p &&
+        (pass == OneToOne || pass == Scaled ||
+         (pass == ThreeQuarter && oot_performance_scale && !game_pass_output));
     // Handheld with the Max Resolution add-on: FSR runs as native AA. DLAA through it is untested.
     const bool native_size = pass == OneToOne && !target_1440p;
     if (native_size && oot_backend != VideoCommon::OcarinaUpscaleBackend::Fsr) {
