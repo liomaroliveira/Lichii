@@ -768,8 +768,6 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         VideoCommon::GpuSplit::RenderThreadOn(), scheduler.BufferArenaEnabled(),
         Scheduler::DeviceSupportsRenderFollower(device));
     VideoCommon::GpuSplit::Get().WatchRenderLocks({&buffer_cache.mutex, &texture_cache.mutex});
-    oot_performance_scale =
-        Settings::AppliedOcarinaRenderScale() == Settings::NvidiaDlssQuality::Performance;
     any_draw_debug_active = std::getenv("EDEN_NX2_WINDOW_TRACE") != nullptr ||
                             std::getenv("EDEN_NX2_CB24_TRACE") != nullptr ||
                             std::getenv("EDEN_NX2_TRACE_VS") != nullptr ||
@@ -6269,10 +6267,15 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
     // the game's later passes run as usual, with no linear stretch to the 4K composite.
     const bool game_pass_output =
         Settings::values.ocarina_fsr_output.GetValue() == Settings::OcarinaFsrOutput::OutputGame;
+    // Read every frame, not at rasterizer creation: in console mode (qlaunch) the rasterizer is
+    // made before the game applies its render-scale patch, which silently forced the game-pass
+    // path whatever output the menu showed (E47).
+    const bool performance_scale =
+        Settings::AppliedOcarinaRenderScale() == Settings::NvidiaDlssQuality::Performance;
     const bool pass_1440p =
         target_1440p &&
         (pass == OneToOne || pass == Scaled ||
-         (pass == ThreeQuarter && oot_performance_scale && !game_pass_output));
+         (pass == ThreeQuarter && performance_scale && !game_pass_output));
     // Handheld with the Max Resolution add-on: FSR runs as native AA. DLAA through it is untested.
     const bool native_size = pass == OneToOne && !target_1440p;
     if (native_size && oot_backend != VideoCommon::OcarinaUpscaleBackend::Fsr) {
