@@ -20,6 +20,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include "common/cityhash.h"
 #include "common/container/unordered_map.h"
 #include <boost/container/small_vector.hpp>
 
@@ -1883,22 +1884,120 @@ bool TextureCache<P>::PublishComputeCollisionImage(u32 index) {
 }
 
 template <class P>
+bool TextureCache<P>::ReuseImageViewRange(std::span<ImageViewInOut> views) {
+    view_range_scratch.resize(views.size());
+    for (size_t i = 0; i < views.size(); ++i) {
+        view_range_scratch[i] = views[i].index;
+    }
+    const u64 hash = Common::CityHash64(reinterpret_cast<const char*>(view_range_scratch.data()), views.size() * sizeof(u32));
+    const auto it = kept_view_ranges.find(hash);
+    if (it == kept_view_ranges.end()) {
+        return false;
+    }
+    const KeptViewRange& kept = it->second;
+    if (kept.frame != frame_tick || kept.removal_serial != image_view_removal_serial ||
+        kept.epoch != scale_epoch ||
+        kept.image_table != &channel_state->graphics_image_table ||
+        kept.image_changes != channel_state->graphics_image_table.changes ||
+        kept.memory != gpu_memory || kept.indices != view_range_scratch ||
+        SampledViewsChange(kept.distinct)) {
+        return false;
+    }
+    for (size_t i = 0; i < views.size(); ++i) {
+        views[i].id = kept.ids[i];
+    }
+    return true;
+}
+
+template <class P>
+void TextureCache<P>::KeepImageViewRange(std::span<const ImageViewInOut> views) {
+    view_range_scratch.resize(views.size());
+    for (size_t i = 0; i < views.size(); ++i) {
+        view_range_scratch[i] = views[i].index;
+    }
+    const u64 hash = Common::CityHash64(reinterpret_cast<const char*>(view_range_scratch.data()), views.size() * sizeof(u32));
+    if (kept_view_ranges.size() >= 64 && !kept_view_ranges.contains(hash)) {
+        kept_view_ranges.clear();
+    }
+    KeptViewRange& kept = kept_view_ranges[hash];
+    kept.indices = view_range_scratch;
+    kept.ids.resize(views.size());
+    for (size_t i = 0; i < views.size(); ++i) {
+        kept.ids[i] = views[i].id;
+    }
+    kept.distinct.assign(views.begin(), views.end());
+    std::ranges::sort(kept.distinct, {}, [](const ImageViewInOut& view) { return view.id.index; });
+    kept.distinct.erase(std::unique(kept.distinct.begin(), kept.distinct.end(),
+                                    [](const ImageViewInOut& lhs, const ImageViewInOut& rhs) {
+                                        return lhs.id == rhs.id;
+                                    }),
+                        kept.distinct.end());
+    kept.frame = frame_tick;
+    kept.removal_serial = image_view_removal_serial;
+    kept.image_changes = channel_state->graphics_image_table.changes;
+    kept.epoch = scale_epoch;
+    kept.image_table = &channel_state->graphics_image_table;
+    kept.memory = gpu_memory;
+}
+
+/// FillImageViews' table of the image views one pass visited, by texture header index.
+struct FillImageViewsTable {
+    static constexpr u32 SIZE = 16384;
+    std::array<u32, SIZE> stamps{};
+    std::array<u32, SIZE> keys{};
+    std::array<ImageViewId, SIZE> ids{};
+    u32 stamp{};
+};
+
+template <class P>
 void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compute, bool blacklist) {
+    // Large lists repeat few textures many times (Kirby Air Riders binds 4,096 elements of ~410
+    // textures to every draw): each index is visited once a pass, as a repeat right after it was.
+    using VisitTable = FillImageViewsTable;
+    static thread_local std::unique_ptr<VisitTable> visit_table;
+    VisitTable* table{};
+    if (views.size() >= 64 && views.size() <= VisitTable::SIZE / 2) {
+        if (!visit_table) {
+            visit_table = std::make_unique<VisitTable>();
+        }
+        table = visit_table.get();
+    }
     bool has_blacklisted = false;
     do {
         has_deleted_images = false;
         if (blacklist) {
             has_blacklisted = false;
         }
+        if (table != nullptr && ++table->stamp == 0) {
+            table->stamps.fill(0);
+            table->stamp = 1;
+        }
         const ImageViewInOut* previous{};
         for (ImageViewInOut& view : views) {
-            // An element repeating the one before (a handle table holding one shadow map in
+            // An element repeating one visited before (a handle table holding one shadow map in
             // many elements, say) is the same view: visiting it again only prepares it again.
             // Not once this pass has deleted image views (scaling an image down below does):
             // that view may have gone with them.
-            view.id = previous != nullptr && previous->index == view.index && !has_deleted_images
-                          ? previous->id
-                          : VisitImageView(view.index, compute);
+            if (previous != nullptr && previous->index == view.index && !has_deleted_images) {
+                view.id = previous->id;
+            } else if (table != nullptr && !has_deleted_images) {
+                u32 slot = (view.index * 0x9E3779B1U) >> 18;
+                while (table->stamps[slot] == table->stamp && table->keys[slot] != view.index) {
+                    slot = (slot + 1) & (VisitTable::SIZE - 1);
+                }
+                if (table->stamps[slot] == table->stamp) {
+                    view.id = table->ids[slot];
+                } else {
+                    view.id = VisitImageView(view.index, compute);
+                    if (!has_deleted_images) {
+                        table->stamps[slot] = table->stamp;
+                        table->keys[slot] = view.index;
+                        table->ids[slot] = view.id;
+                    }
+                }
+            } else {
+                view.id = VisitImageView(view.index, compute);
+            }
             previous = &view;
             if (blacklist) {
                 if (view.blacklist && view.id != NULL_IMAGE_VIEW_ID) {

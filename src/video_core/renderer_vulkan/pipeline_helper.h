@@ -7,9 +7,12 @@
 
 #include <cstddef>
 #include <optional>
+#include <unordered_map>
+#include <vector>
 
 #include <boost/container/small_vector.hpp>
 
+#include "common/cityhash.h"
 #include "common/common_types.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/shader_info.h"
@@ -438,6 +441,33 @@ public:
            VideoCore::Surface::IsPixelFormatETC2(format);
 }
 
+/// PushImageDescriptors: the entries a large array of view and sampler pairs pushed.
+struct KeptArrayDescriptors {
+    std::vector<u64> pairs;
+    std::vector<DescriptorUpdateEntry> entries;
+    u64 kind{};
+    u64 removal_serial{};
+    u64 scale_epoch{};
+    u64 sampler_changes{};
+    const void* sampler_table{};
+    bool rescaled{};
+    bool valid{};
+};
+
+/// PushImageDescriptors' per-descriptor table of resolved view and sampler pairs.
+struct SampledDescriptorMemo {
+    struct Entry {
+        VkImageView view;
+        VkSampler sampler;
+        bool rescaled;
+    };
+    static constexpr u32 SIZE = 8192;
+    std::array<u32, SIZE> stamps{};
+    std::array<u64, SIZE> keys{};
+    std::array<Entry, SIZE> entries{};
+    u32 stamp{};
+};
+
 inline void PushImageDescriptors(TextureCache& texture_cache,
                                  GuestDescriptorQueue& guest_descriptor_queue,
                                  const Shader::Info& info, RescalingPushConstant& rescaling,
@@ -447,11 +477,11 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
     const u32 num_image_buffers = Shader::NumDescriptors(info.image_buffer_descriptors);
     views += num_texture_buffers;
     views += num_image_buffers;
+    using SampledEntry = SampledDescriptorMemo::Entry;
     for (const auto& desc : info.texture_descriptors) {
         bool is_rescaled{};
-        for (u32 index = 0; index < desc.count; ++index) {
-            VideoCommon::ImageViewId image_view_id{(views++)->id};
-            const VideoCommon::SamplerId sampler_id{*(samplers++)};
+        const auto resolve = [&](VideoCommon::ImageViewId image_view_id,
+                                 VideoCommon::SamplerId sampler_id) -> SampledEntry {
             if (desc.is_depth && image_view_id != VideoCommon::NULL_IMAGE_VIEW_ID &&
                 IsUncomparable(texture_cache.GetImageView(image_view_id),
                                desc.handle_program != ~0U)) {
@@ -464,10 +494,90 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                 if (null_image_view != VK_NULL_HANDLE) vk_image_view = null_image_view;
             }
             Sampler& sampler{texture_cache.GetSampler(sampler_id)};
-            guest_descriptor_queue.AddSampledImage(vk_image_view,
-                                                   sampler.HandleFor(image_view, desc.is_depth));
-            const bool element_rescaled{texture_cache.IsRescaling(image_view)};
-            is_rescaled |= element_rescaled;
+            return {vk_image_view, sampler.HandleFor(image_view, desc.is_depth),
+                    texture_cache.IsRescaling(image_view)};
+        };
+        if (desc.count >= 64 && desc.count <= 4096) {
+            // The same array of views and samplers (the same table bound to many draws) pushes
+            // the entries it pushed before, while no view went away, no image changed its scale
+            // and the sampler table is the same.
+            static thread_local std::vector<u64> pairs;
+            static thread_local std::unordered_map<u64, KeptArrayDescriptors> kept_arrays;
+            pairs.resize(desc.count);
+            for (u32 index = 0; index < desc.count; ++index) {
+                pairs[index] = (u64{views[index].id.index} << 32) | samplers[index].index;
+            }
+            const u64 kind = (u64{static_cast<u32>(desc.type)} << 2) | (desc.is_depth ? 1 : 0) |
+                             (desc.handle_program != ~0U ? 2 : 0);
+            const u64 array_key = Common::CityHash64(reinterpret_cast<const char*>(pairs.data()),
+                                                     pairs.size() * sizeof(u64)) ^
+                                  (kind * 0x9E3779B97F4A7C15ULL);
+            if (kept_arrays.size() >= 64 && !kept_arrays.contains(array_key)) {
+                kept_arrays.clear();
+            }
+            KeptArrayDescriptors& kept = kept_arrays[array_key];
+            if (kept.valid && kept.kind == kind &&
+                kept.removal_serial == texture_cache.ImageViewRemovalSerial() &&
+                kept.scale_epoch == texture_cache.ScaleEpoch() &&
+                kept.sampler_table == texture_cache.GraphicsSamplerTableKey() &&
+                kept.sampler_changes == texture_cache.GraphicsSamplerTableChanges() &&
+                kept.pairs == pairs) {
+                guest_descriptor_queue.AddEntries(
+                    std::span<const DescriptorUpdateEntry>{kept.entries.data(), kept.entries.size()});
+                views += desc.count;
+                samplers += desc.count;
+                rescaling.PushTexture(kept.rescaled);
+                continue;
+            }
+            const size_t first_entry = guest_descriptor_queue.UpdateCount();
+            // Large arrays repeat few view and sampler pairs (Kirby Air Riders: ~410 textures in
+            // 4,096 elements a draw); within one descriptor the entry depends on the pair alone.
+            using Memo = SampledDescriptorMemo;
+            static thread_local std::unique_ptr<Memo> memo_storage;
+            if (!memo_storage) {
+                memo_storage = std::make_unique<Memo>();
+            }
+            Memo& memo = *memo_storage;
+            if (++memo.stamp == 0) {
+                memo.stamps.fill(0);
+                memo.stamp = 1;
+            }
+            for (u32 index = 0; index < desc.count; ++index) {
+                const VideoCommon::ImageViewId image_view_id{(views++)->id};
+                const VideoCommon::SamplerId sampler_id{*(samplers++)};
+                const u64 key = (u64{image_view_id.index} << 32) | sampler_id.index;
+                u32 slot = static_cast<u32>((key * 0x9E3779B97F4A7C15ULL) >> 51);
+                while (memo.stamps[slot] == memo.stamp && memo.keys[slot] != key) {
+                    slot = (slot + 1) & (Memo::SIZE - 1);
+                }
+                if (memo.stamps[slot] != memo.stamp) {
+                    memo.stamps[slot] = memo.stamp;
+                    memo.keys[slot] = key;
+                    memo.entries[slot] = resolve(image_view_id, sampler_id);
+                }
+                const SampledEntry& entry = memo.entries[slot];
+                guest_descriptor_queue.AddSampledImage(entry.view, entry.sampler);
+                is_rescaled |= entry.rescaled;
+            }
+            rescaling.PushTexture(is_rescaled);
+            const DescriptorUpdateEntry* const pushed = guest_descriptor_queue.UpdateData();
+            kept.entries.assign(pushed + first_entry, pushed + guest_descriptor_queue.UpdateCount());
+            kept.pairs = pairs;
+            kept.kind = kind;
+            kept.rescaled = is_rescaled;
+            kept.removal_serial = texture_cache.ImageViewRemovalSerial();
+            kept.scale_epoch = texture_cache.ScaleEpoch();
+            kept.sampler_table = texture_cache.GraphicsSamplerTableKey();
+            kept.sampler_changes = texture_cache.GraphicsSamplerTableChanges();
+            kept.valid = true;
+            continue;
+        }
+        for (u32 index = 0; index < desc.count; ++index) {
+            const VideoCommon::ImageViewId image_view_id{(views++)->id};
+            const VideoCommon::SamplerId sampler_id{*(samplers++)};
+            const SampledEntry entry = resolve(image_view_id, sampler_id);
+            guest_descriptor_queue.AddSampledImage(entry.view, entry.sampler);
+            is_rescaled |= entry.rescaled;
         }
         rescaling.PushTexture(is_rescaled);
     }

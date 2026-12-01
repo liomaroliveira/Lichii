@@ -56,6 +56,45 @@
 namespace Vulkan {
 namespace {
 
+/// Large texture handle arrays in constant buffers (Kirby Air Riders binds four 1,024-entry tables
+/// of the whole texture set to every draw). Resolving each element costs a guest memory read and a
+/// sampler lookup, ~30 us a draw; the tables rarely change between draws. Keyed by what decides
+/// the result: the handle bytes, the sampler word, the sampler table and the binding mode.
+struct HandleArrayKey {
+    GPUVAddr base;
+    u32 count;
+    u32 size_shift;
+    u32 shift_left;
+    u32 secondary_shift_left;
+    bool has_secondary;
+    bool operator==(const HandleArrayKey&) const = default;
+};
+struct HandleArrayKeyHash {
+    size_t operator()(const HandleArrayKey& key) const noexcept {
+        u64 h = key.base * 0x9E3779B97F4A7C15ULL;
+        h ^= (u64{key.count} << 32 | key.size_shift << 16 | key.shift_left << 8 |
+              key.secondary_shift_left << 1 | u64{key.has_secondary}) + 0x632BE59BD9B4E019ULL;
+        return static_cast<size_t>(h ^ (h >> 29));
+    }
+};
+struct HandleArrayEntry {
+    std::vector<u8> raw;
+    std::vector<u32> view_indices;
+    std::vector<VideoCommon::ImageViewInOut> views;
+    std::vector<VideoCommon::SamplerId> samplers;
+    const void* memory{};
+    const void* sampler_table{};
+    u64 sampler_changes{};
+    u32 secondary{};
+    bool via_header_index{};
+    bool valid{};
+};
+constexpr u32 HANDLE_ARRAY_MIN_COUNT = 64;
+std::atomic<u64> g_handle_array_hits{};
+std::atomic<u64> g_handle_array_misses{};
+std::atomic<u64> g_view_range_hits{};
+std::atomic<u64> g_view_range_misses{};
+
 using boost::container::small_vector;
 using boost::container::static_vector;
 using Shader::ImageBufferDescriptor;
@@ -1112,6 +1151,91 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             }
             return TexturePair(gpu_memory->Read<u32>(addr), via_header_index);
         }};
+        // A large array of handles read from a constant buffer: resolved from the per-thread
+        // cache while its bytes, sampler word and sampler table are unchanged (HandleArrayEntry).
+        const auto cached_handle_array{[&](const Shader::TextureDescriptor& desc) -> bool {
+            if (desc.count < HANDLE_ARRAY_MIN_COUNT || desc.handle_program != ~0U ||
+                desc.handle_is_pointer_word || !cbufs[desc.cbuf_index].enabled ||
+                (desc.has_secondary && !cbufs[desc.secondary_cbuf_index].enabled)) {
+                return false;
+            }
+            const u64 bytes = u64{desc.count} << desc.size_shift;
+            if (!desc.has_secondary) {
+                // HandleIsStoragePointer: an element that is a storage buffer's pointer word.
+                const u64 first = desc.cbuf_offset;
+                for (const auto& storage : info.storage_buffers_descriptors) {
+                    if (storage.cbuf_index == desc.cbuf_index && storage.cbuf_offset + 8 > first &&
+                        storage.cbuf_offset < first + bytes) {
+                        return false;
+                    }
+                }
+            }
+            static thread_local std::unordered_map<HandleArrayKey, HandleArrayEntry,
+                                                   HandleArrayKeyHash>
+                cache;
+            static thread_local std::vector<u8> scratch;
+            const HandleArrayKey array_key{
+                .base = cbufs[desc.cbuf_index].address + desc.cbuf_offset,
+                .count = desc.count,
+                .size_shift = desc.size_shift,
+                .shift_left = desc.has_secondary ? desc.shift_left : 0,
+                .secondary_shift_left = desc.has_secondary ? desc.secondary_shift_left : 0,
+                .has_secondary = desc.has_secondary,
+            };
+            const u32 secondary =
+                desc.has_secondary
+                    ? gpu_memory->Read<u32>(cbufs[desc.secondary_cbuf_index].address +
+                                            desc.secondary_cbuf_offset)
+                    : 0;
+            // Compared where the guest keeps it when the range is one host mapping.
+            const u8* data = gpu_memory->GetSpan(array_key.base, bytes);
+            if (data == nullptr) {
+                scratch.resize(bytes);
+                gpu_memory->ReadBlockUnsafe(array_key.base, scratch.data(), bytes);
+                data = scratch.data();
+            }
+            if (cache.size() > 512) {
+                cache.clear();
+            }
+            HandleArrayEntry& entry = cache[array_key];
+            if (entry.valid && entry.memory == gpu_memory &&
+                entry.sampler_table == texture_cache.GraphicsSamplerTableKey() &&
+                entry.sampler_changes == texture_cache.GraphicsSamplerTableChanges() &&
+                entry.secondary == secondary && entry.via_header_index == via_header_index &&
+                entry.raw.size() == bytes && std::memcmp(entry.raw.data(), data, bytes) == 0) {
+                g_handle_array_hits.fetch_add(1, std::memory_order_relaxed);
+                views.insert(views.end(), entry.views.begin(), entry.views.end());
+                samplers.insert(samplers.end(), entry.samplers.begin(), entry.samplers.end());
+                return true;
+            }
+            g_handle_array_misses.fetch_add(1, std::memory_order_relaxed);
+            entry.valid = false;
+            entry.raw.assign(data, data + bytes);
+            entry.view_indices.resize(desc.count);
+            entry.samplers.resize(desc.count);
+            for (u32 index = 0; index < desc.count; ++index) {
+                u32 word;
+                std::memcpy(&word, entry.raw.data() + (size_t{index} << desc.size_shift),
+                            sizeof(word));
+                const u32 raw = desc.has_secondary
+                                    ? (word << desc.shift_left) |
+                                          (secondary << desc.secondary_shift_left)
+                                    : word;
+                const auto handle{TexturePair(raw, via_header_index)};
+                entry.view_indices[index] = handle.first;
+                entry.samplers[index] = texture_cache.GetSamplerId(handle.second, false);
+                views.push_back({handle.first});
+            }
+            entry.views.assign(views.end() - desc.count, views.end());
+            samplers.insert(samplers.end(), entry.samplers.begin(), entry.samplers.end());
+            entry.memory = gpu_memory;
+            entry.sampler_table = texture_cache.GraphicsSamplerTableKey();
+            entry.sampler_changes = texture_cache.GraphicsSamplerTableChanges();
+            entry.secondary = secondary;
+            entry.via_header_index = via_header_index;
+            entry.valid = true;
+            return true;
+        }};
         const auto add_image{[&](const auto& desc, bool blacklist) LAMBDA_FORCEINLINE {
             for (u32 index = 0; index < desc.count; ++index) {
                 const auto handle{read_handle(desc, index)};
@@ -1165,6 +1289,10 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                     ++texture;
                     continue;
                 }
+                if (!use_memo && cached_handle_array(desc)) {
+                    ++texture;
+                    continue;
+                }
                 for (u32 index = 0; index < desc.count; ++index) {
                     const auto handle{VideoCommon::HandleIsStoragePointer(info, desc, index)
                                           ? VideoCommon::NULL_TEXTURE_HANDLE
@@ -1210,13 +1338,89 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     }
     ASSERT(views.size() == num_image_elements);
     ASSERT(samplers.size() == num_textures);
+    if (Profile::Enabled()) {
+        static thread_local u64 report_start{};
+        const u64 now = Profile::Now();
+        if (report_start == 0) {
+            report_start = now;
+        } else if (now - report_start > 10'000'000'000ULL) {
+            LOG_INFO(Render_Vulkan,
+                     "Texture arrays in 10 s: handles kept {} / read {}, views kept {} / "
+                     "resolved {}",
+                     g_handle_array_hits.exchange(0), g_handle_array_misses.exchange(0),
+                     g_view_range_hits.exchange(0), g_view_range_misses.exchange(0));
+            report_start = now;
+        }
+    }
+    // Texture arrays of 64 or more elements (Kirby Air Riders binds four 1,024-element tables
+    // to each draw) take the views resolved for the same indices earlier in the frame
+    // (TextureCache::ReuseImageViewRange); the rest is resolved as usual.
+    boost::container::small_vector<std::pair<u32, u32>, 8> array_ranges;
+    if (resolve_in_full && !use_memo) {
+        u32 offset{};
+        for (size_t stage = 0; stage < Spec::enabled_stages.size(); ++stage) {
+            if (!Spec::enabled_stages[stage]) {
+                continue;
+            }
+            const Shader::Info& stage_info{stage_infos[stage]};
+            offset += Shader::NumDescriptors(stage_info.texture_buffer_descriptors);
+            offset += Shader::NumDescriptors(stage_info.image_buffer_descriptors);
+            for (const auto& desc : stage_info.texture_descriptors) {
+                if (desc.count >= HANDLE_ARRAY_MIN_COUNT) {
+                    array_ranges.emplace_back(offset, desc.count);
+                }
+                offset += desc.count;
+            }
+            offset += Shader::NumDescriptors(stage_info.image_descriptors);
+        }
+        ASSERT(offset == views.size());
+    }
+    const auto fill_with_kept_arrays = [&] {
+        const std::span<VideoCommon::ImageViewInOut> all{views.data(), views.size()};
+        const u64 removal_before = texture_cache.ImageViewRemovalSerial();
+        boost::container::small_vector<bool, 8> reused(array_ranges.size());
+        u32 cursor{};
+        for (size_t i = 0; i < array_ranges.size(); ++i) {
+            const auto [first, count] = array_ranges[i];
+            if (!texture_cache.ReuseImageViewRange(all.subspan(first, count))) {
+                continue;
+            }
+            reused[i] = true;
+            if (cursor < first) {
+                texture_cache.FillImageViews(all.subspan(cursor, first - cursor), false,
+                                             Spec::has_images);
+            }
+            cursor = first + count;
+        }
+        if (cursor < all.size()) {
+            texture_cache.FillImageViews(all.subspan(cursor), false, Spec::has_images);
+        }
+        if (texture_cache.ImageViewRemovalSerial() != removal_before) {
+            // A view went away while the pieces resolved: ids taken before may be gone with it.
+            texture_cache.FillImageViews(all, false, Spec::has_images);
+            std::ranges::fill(reused, false);
+        }
+        for (size_t i = 0; i < array_ranges.size(); ++i) {
+            if (reused[i]) {
+                g_view_range_hits.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                g_view_range_misses.fetch_add(1, std::memory_order_relaxed);
+                const auto [first, count] = array_ranges[i];
+                texture_cache.KeepImageViewRange(all.subspan(first, count));
+            }
+        }
+    };
     if (resolve_in_full) {
         Profile::Scope scope{Profile::Zone::FillImageViews};
         if (memo_hit && verify_memo) {
             texture_cache.LogPrepares(&full_prepared, false);
         }
-        texture_cache.FillImageViews(std::span(views.data(), views.size()), false,
-                                     Spec::has_images);
+        if (!array_ranges.empty()) {
+            fill_with_kept_arrays();
+        } else {
+            texture_cache.FillImageViews(std::span(views.data(), views.size()), false,
+                                         Spec::has_images);
+        }
         if (memo_hit && verify_memo) {
             texture_cache.LogPrepares(nullptr, false);
             // The dry memo pass skipped PrepareImage, and guest memory can change while the
