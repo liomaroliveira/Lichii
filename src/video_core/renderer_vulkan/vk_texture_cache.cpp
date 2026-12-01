@@ -5859,6 +5859,7 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
                           image.gpu_addr, width, height, levels);
             }
             image.flags |= VideoCommon::ImageFlagBits::CpuModified;
+            VideoCommon::NoteSamplingChange();
             TransitionImageLayout(image);
             return;
         }

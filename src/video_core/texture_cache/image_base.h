@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -218,11 +220,23 @@ void NoteStorageWrite(ImageBase& image, u32 levels_before, const SubresourceRang
 [[nodiscard]] bool HoldsStorageWrites(const ImageBase& image,
                                       const SubresourceRange& range) noexcept;
 
+/// Bumped whenever an image may start to need PrepareImage before it is sampled: marked CPU
+/// modified, aliased, or a newer alias written (SamplingChangesImage). Views checked to need no
+/// preparation stay so while it is the same.
+inline std::atomic<u64> g_sampling_change_serial{};
+
+inline void NoteSamplingChange() noexcept {
+    g_sampling_change_serial.fetch_add(1, std::memory_order_relaxed);
+}
+
 /// Sets an image's modification tick and raises its aliases' newest_alias_tick to it.
 template <typename Images>
 void SetModificationTick(Images& images, ImageBase& image, u64 tick) {
     image.flags &= ~ImageFlagBits::GuestReplacedContents;
     image.modification_tick = tick;
+    if (!image.aliased_images.empty()) {
+        NoteSamplingChange();
+    }
     for (const AliasedImage& alias : image.aliased_images) {
         u64& newest = images[alias.id].newest_alias_tick;
         newest = (std::max)(newest, tick);

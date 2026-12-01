@@ -765,6 +765,7 @@ void TextureCache<P>::ReloadUnderLanded(DAddr cpu_addr, u64 size, u64 tick) {
     ForEachImageInRegion(cpu_addr, size, [tick](ImageId, ImageBase& image) {
         if (False(image.flags & ImageFlagBits::GpuModified) && image.modification_tick <= tick) {
             image.flags |= ImageFlagBits::CpuModified;
+            NoteSamplingChange();
         }
     });
 }
@@ -1899,30 +1900,40 @@ u64 TextureCache<P>::ViewRangeKey(std::span<const ImageViewInOut> views, u64 key
 
 template <class P>
 const std::vector<ImageViewInOut>* TextureCache<P>::ReuseImageViewRange(
-    std::span<ImageViewInOut> views, u64 key) {
+    std::span<ImageViewInOut> views, u64 key, u64* fill_serial) {
     const bool keyed = key != 0;
     const auto it = kept_view_ranges.find(ViewRangeKey(views, key));
     if (it == kept_view_ranges.end()) {
         return nullptr;
     }
-    const KeptViewRange& kept = it->second;
+    KeptViewRange& kept = it->second;
     if (kept.frame != frame_tick || kept.removal_serial != image_view_removal_serial ||
         kept.epoch != scale_epoch ||
         kept.image_table != &channel_state->graphics_image_table ||
         kept.image_changes != channel_state->graphics_image_table.changes ||
         kept.memory != gpu_memory || kept.ids.size() != views.size() ||
-        (!keyed && kept.indices != view_range_scratch) || SampledViewsChange(kept.distinct)) {
+        (!keyed && kept.indices != view_range_scratch)) {
         return nullptr;
+    }
+    const u64 sampling_serial = g_sampling_change_serial.load(std::memory_order_relaxed);
+    if (kept.sampling_serial != sampling_serial) {
+        if (SampledViewsChange(kept.distinct)) {
+            return nullptr;
+        }
+        kept.sampling_serial = sampling_serial;
     }
     for (size_t i = 0; i < views.size(); ++i) {
         views[i].id = kept.ids[i];
+    }
+    if (fill_serial != nullptr) {
+        *fill_serial = kept.fill_serial;
     }
     return &kept.distinct;
 }
 
 template <class P>
 const std::vector<ImageViewInOut>* TextureCache<P>::KeepImageViewRange(
-    std::span<const ImageViewInOut> views, u64 key) {
+    std::span<const ImageViewInOut> views, u64 key, u64* fill_serial) {
     const bool keyed = key != 0;
     const u64 range_key = ViewRangeKey(views, key);
     if (kept_view_ranges.size() >= 256 && !kept_view_ranges.contains(range_key)) {
@@ -1948,11 +1959,17 @@ const std::vector<ImageViewInOut>* TextureCache<P>::KeepImageViewRange(
                                     }),
                         kept.distinct.end());
     kept.frame = frame_tick;
+    // FillImageViews just prepared them: none needs preparing until the serial moves.
+    kept.sampling_serial = g_sampling_change_serial.load(std::memory_order_relaxed);
     kept.removal_serial = image_view_removal_serial;
     kept.image_changes = channel_state->graphics_image_table.changes;
     kept.epoch = scale_epoch;
     kept.image_table = &channel_state->graphics_image_table;
     kept.memory = gpu_memory;
+    kept.fill_serial = ++next_fill_serial;
+    if (fill_serial != nullptr) {
+        *fill_serial = kept.fill_serial;
+    }
     return &kept.distinct;
 }
 
@@ -2648,6 +2665,7 @@ void TextureCache<P>::MarkImageWritten(ImageId image_id, Image& image, DAddr cpu
     if (True(image.flags & ImageFlagBits::UnwrittenSparse)) {
         // Written at last: a backed image replaces it where it is used next.
         image.flags |= ImageFlagBits::CpuModified | ImageFlagBits::Remapped;
+        NoteSamplingChange();
         return;
     }
     if (True(image.flags & ImageFlagBits::SparseTiles)) {
@@ -2662,6 +2680,7 @@ void TextureCache<P>::MarkImageWritten(ImageId image_id, Image& image, DAddr cpu
         return;
     }
     image.flags |= ImageFlagBits::CpuModified;
+    NoteSamplingChange();
     if (True(image.flags & ImageFlagBits::Tracked)) {
         UntrackImage(image, image_id);
     }
@@ -2898,6 +2917,7 @@ void TextureCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t siz
         Image& image = slot_images[id];
         if (False(image.flags & ImageFlagBits::CpuModified)) {
             image.flags |= ImageFlagBits::CpuModified;
+            NoteSamplingChange();
             if (True(image.flags & ImageFlagBits::Tracked)) {
                 UntrackImage(image, id);
             }
@@ -3786,6 +3806,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
             try_upload();
         } catch (const std::bad_alloc&) {
             image.flags |= ImageFlagBits::CpuModified;
+            NoteSamplingChange();
             image.load_tick = previous_load_tick;
             image.storage_written_levels = previous_storage_written_levels;
             NoteHostOutOfMemory("upload", image);
@@ -3843,6 +3864,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
             UploadImageContents(image, staging);
         } catch (const std::bad_alloc&) {
             image.flags |= ImageFlagBits::CpuModified;
+            NoteSamplingChange();
             image.load_tick = previous_load_tick;
             image.storage_written_levels = previous_storage_written_levels;
             if (False(image.flags & ImageFlagBits::Sparse) ||
@@ -3970,6 +3992,7 @@ void TextureCache<P>::MarkLayersWritten(Image& image, DAddr cpu_addr, size_t siz
     const u32 layers = static_cast<u32>(image.info.resources.layers);
     if (False(image.flags & ImageFlagBits::CpuModified)) {
         image.flags |= ImageFlagBits::CpuModified;
+        NoteSamplingChange();
         image.dirty_layers.assign(Common::DivCeil(layers, 64U), 0);
     }
     const DAddr begin = (std::max<DAddr>)(cpu_addr, image.cpu_addr) - image.cpu_addr;
@@ -3996,6 +4019,7 @@ void TextureCache<P>::MarkRangeWritten(Image& image, DAddr cpu_addr, size_t size
         return;
     }
     image.flags |= ImageFlagBits::CpuModified;
+    NoteSamplingChange();
     image.dirty_ranges.emplace_back(begin - image.cpu_addr, end - begin);
 }
 
@@ -4688,6 +4712,7 @@ void TextureCache<P>::TickAsyncDecode() {
             if (!superseded) {
                 image.flags &= ~ImageFlagBits::IsDecoding;
                 image.flags |= ImageFlagBits::CpuModified;
+                NoteSamplingChange();
                 if (True(image.flags & ImageFlagBits::Tracked)) {
                     UntrackImage(image, async_decode->image_id);
                 }
@@ -5081,6 +5106,7 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     for (const ImageId aliased_id : join_right_aliased_ids) {
         ImageBase& aliased = slot_images[aliased_id];
         size_t alias_index = new_image_base.aliased_images.size();
+        NoteSamplingChange();
         if (!AddImageAlias(new_image_base, aliased, new_image_id, aliased_id)) {
             continue;
         }
@@ -5090,6 +5116,7 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     for (const ImageId aliased_id : join_left_aliased_ids) {
         ImageBase& aliased = slot_images[aliased_id];
         size_t alias_index = new_image_base.aliased_images.size();
+        NoteSamplingChange();
         if (!AddImageAlias(aliased, new_image_base, aliased_id, new_image_id)) {
             continue;
         }
@@ -6284,6 +6311,7 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
     if (aliased_images.empty()) {
         // Newer aliases were deleted since: skip the walk until one is modified again.
         image.newest_alias_tick = image.modification_tick;
+        NoteSamplingChange();
         return;
     }
     const bool can_rescale = ImageCanRescale(image);
@@ -6296,6 +6324,7 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
     }
     SetModificationTick(slot_images, image, most_recent_tick);
     image.newest_alias_tick = most_recent_tick;
+    NoteSamplingChange();
     image.storage_written_levels = 0;
     if (any_modified) {
         image.flags |= ImageFlagBits::GpuModified;
@@ -6382,6 +6411,7 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
                         image.gpu_addr);
             Tegra::Nx2SparseMarkWritten(image.gpu_addr, image.guest_size_bytes);
             image.flags |= ImageFlagBits::CpuModified | ImageFlagBits::Remapped;
+            NoteSamplingChange();
             VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
         }
         MarkModification(image);
