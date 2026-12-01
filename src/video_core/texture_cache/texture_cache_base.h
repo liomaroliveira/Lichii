@@ -406,10 +406,11 @@ public:
     /// `key`: nonzero names the range's indices (the caller knows they are the same whenever
     /// the key is), else the indices are hashed and compared. Both return the range's distinct
     /// views (nullptr when nothing was reused), good until the next frame.
+    /// `fill_serial`: set to a number that is the same exactly when the range's ids are.
     [[nodiscard]] const std::vector<ImageViewInOut>* ReuseImageViewRange(
-        std::span<ImageViewInOut> views, u64 key = 0);
+        std::span<ImageViewInOut> views, u64 key = 0, u64* fill_serial = nullptr);
     const std::vector<ImageViewInOut>* KeepImageViewRange(std::span<const ImageViewInOut> views,
-                                                          u64 key = 0);
+                                                          u64 key = 0, u64* fill_serial = nullptr);
 
     /// Return a constant reference to the given sampler id
     [[nodiscard]] const Sampler& GetSampler(SamplerId id) const noexcept;
@@ -1051,6 +1052,8 @@ private:
         std::vector<ImageViewId> ids;
         std::vector<ImageViewInOut> distinct;
         u64 frame{};
+        u64 sampling_serial{}; ///< g_sampling_change_serial when `distinct` needed no preparing
+        u64 fill_serial{};     ///< New whenever `ids` are
         u64 removal_serial{};
         u64 image_changes{};
         u64 epoch{};
@@ -1060,6 +1063,7 @@ private:
     std::unordered_map<u64, KeptViewRange> kept_view_ranges;
     u64 ViewRangeKey(std::span<const ImageViewInOut> views, u64 key);
     std::vector<u32> view_range_scratch;
+    u64 next_fill_serial{};
 
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};

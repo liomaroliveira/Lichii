@@ -569,6 +569,10 @@ struct SeparateArrayRefs {
     };
     boost::container::small_vector<Ref, 8> arrays;
     u64 draw{}; ///< Nonzero: keeps the arrays it refers to from eviction while it is filled
+    /// In: per array in order, a number the same exactly when its views and samplers are
+    /// (TextureCache fill serials), or 0 when unknown: then they are compared.
+    boost::container::small_vector<u64, 8> keys;
+    size_t next_key{};
 };
 
 /// `separate`: the stage keeps its large texture arrays in set 1; their entries go there.
@@ -609,16 +613,43 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
             // set 1 instead of its set 0 entries.
             static thread_local std::vector<u64> pairs;
             static thread_local std::unordered_map<u64, KeptArrayDescriptors> kept_arrays;
+            static thread_local std::unordered_map<u64, u64> kept_by_fill;
             static thread_local u64 next_serial{};
-            pairs.resize(desc.count);
-            for (u32 index = 0; index < desc.count; ++index) {
-                pairs[index] = (u64{views[index].id.index} << 32) | samplers[index].index;
-            }
             const u64 kind = (u64{static_cast<u32>(desc.type)} << 2) | (desc.is_depth ? 1 : 0) |
                              (desc.handle_program != ~0U ? 2 : 0);
-            const u64 array_key = Common::CityHash64(reinterpret_cast<const char*>(pairs.data()),
-                                                     pairs.size() * sizeof(u64)) ^
-                                  (kind * 0x9E3779B97F4A7C15ULL);
+            const u64 fill_key =
+                separate != nullptr && separate->next_key < separate->keys.size()
+                    ? separate->keys[separate->next_key++]
+                    : 0;
+            const u64 fill_lookup = (fill_key * 0x9E3779B97F4A7C15ULL) ^ kind;
+            const auto fresh = [&](const KeptArrayDescriptors& kept) {
+                return kept.valid && kept.kind == kind &&
+                       kept.removal_serial == texture_cache.ImageViewRemovalSerial() &&
+                       kept.scale_epoch == texture_cache.ScaleEpoch() &&
+                       kept.sampler_table == texture_cache.GraphicsSamplerTableKey() &&
+                       kept.sampler_changes == texture_cache.GraphicsSamplerTableChanges();
+            };
+            u64 array_key{};
+            bool linked{};
+            if (fill_key != 0) {
+                // The same fill serial: the same views and samplers as when it was linked.
+                if (const auto link = kept_by_fill.find(fill_lookup); link != kept_by_fill.end()) {
+                    if (const auto it = kept_arrays.find(link->second);
+                        it != kept_arrays.end() && fresh(it->second)) {
+                        array_key = link->second;
+                        linked = true;
+                    }
+                }
+            }
+            if (!linked) {
+                pairs.resize(desc.count);
+                for (u32 index = 0; index < desc.count; ++index) {
+                    pairs[index] = (u64{views[index].id.index} << 32) | samplers[index].index;
+                }
+                array_key = Common::CityHash64(reinterpret_cast<const char*>(pairs.data()),
+                                               pairs.size() * sizeof(u64)) ^
+                            (kind * 0x9E3779B97F4A7C15ULL);
+            }
             const u64 draw = separate != nullptr ? separate->draw : 0;
             if (kept_arrays.size() >= 64 && !kept_arrays.contains(array_key)) {
                 // Arrays this draw took stay: `separate` points at their entries.
@@ -627,12 +658,7 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                 });
             }
             KeptArrayDescriptors& kept = kept_arrays[array_key];
-            if (!(kept.valid && kept.kind == kind &&
-                  kept.removal_serial == texture_cache.ImageViewRemovalSerial() &&
-                  kept.scale_epoch == texture_cache.ScaleEpoch() &&
-                  kept.sampler_table == texture_cache.GraphicsSamplerTableKey() &&
-                  kept.sampler_changes == texture_cache.GraphicsSamplerTableChanges() &&
-                  kept.pairs == pairs)) {
+            if (!linked && !(fresh(kept) && kept.pairs == pairs)) {
                 // Large arrays repeat few view and sampler pairs (Kirby Air Riders: ~410
                 // textures in 4,096 elements a draw); within one descriptor the entry depends on
                 // the pair alone.
@@ -677,6 +703,12 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                 kept.valid = true;
             }
             kept.last_draw = draw;
+            if (fill_key != 0 && !linked) {
+                if (kept_by_fill.size() >= 1024) {
+                    kept_by_fill.clear();
+                }
+                kept_by_fill[fill_lookup] = array_key;
+            }
             if (separate != nullptr) {
                 separate->arrays.push_back({kept.serial, &kept.entries});
             } else {

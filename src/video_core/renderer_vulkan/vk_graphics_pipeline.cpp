@@ -1563,6 +1563,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     // to each draw) take the views resolved for the same indices earlier in the frame
     // (TextureCache::ReuseImageViewRange); the rest is resolved as usual.
     boost::container::small_vector<std::pair<u32, u32>, 8> array_ranges;
+    boost::container::small_vector<bool, 8> range_in_set1;
+    boost::container::small_vector<u64, 8> range_fill;
     if (resolve_in_full && !use_memo) {
         u32 offset{};
         for (size_t stage = 0; stage < Spec::enabled_stages.size(); ++stage) {
@@ -1575,6 +1577,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             for (const auto& desc : stage_info.texture_descriptors) {
                 if (desc.count >= HANDLE_ARRAY_MIN_COUNT) {
                     array_ranges.emplace_back(offset, desc.count);
+                    range_in_set1.push_back(stage_separates[stage] && separate_set_layout &&
+                                            Shader::IsSeparateTextureArray(desc));
                 }
                 offset += desc.count;
             }
@@ -1598,11 +1602,12 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
         const u64 removal_before = texture_cache.ImageViewRemovalSerial();
         boost::container::small_vector<bool, 8> reused(array_ranges.size());
         range_distinct.assign(array_ranges.size(), nullptr);
+        range_fill.assign(array_ranges.size(), 0);
         u32 cursor{};
         for (size_t i = 0; i < array_ranges.size(); ++i) {
             const auto [first, count] = array_ranges[i];
-            range_distinct[i] =
-                texture_cache.ReuseImageViewRange(all.subspan(first, count), key_at(first));
+            range_distinct[i] = texture_cache.ReuseImageViewRange(all.subspan(first, count),
+                                                                  key_at(first), &range_fill[i]);
             if (range_distinct[i] == nullptr) {
                 continue;
             }
@@ -1627,8 +1632,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             } else {
                 g_view_range_misses.fetch_add(1, std::memory_order_relaxed);
                 const auto [first, count] = array_ranges[i];
-                range_distinct[i] =
-                    texture_cache.KeepImageViewRange(all.subspan(first, count), key_at(first));
+                range_distinct[i] = texture_cache.KeepImageViewRange(
+                    all.subspan(first, count), key_at(first), &range_fill[i]);
             }
         }
     };
@@ -1841,6 +1846,15 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     const VideoCommon::ImageViewInOut* views_it{views.data()};
     size_t fragment_entry{};
     SeparateArrayRefs separate_refs{.arrays = {}, .draw = NextSeparateDraw()};
+    if (range_fill.size() == array_ranges.size()) {
+        for (size_t i = 0; i < array_ranges.size(); ++i) {
+            if (range_in_set1[i]) {
+                // Only arrays from the handle cache: its key covers their samplers too.
+                separate_refs.keys.push_back(key_at(array_ranges[i].first) != 0 ? range_fill[i]
+                                                                                : 0);
+            }
+        }
+    }
     const auto prepare_stage{[&](size_t stage) LAMBDA_FORCEINLINE {
         {
             Profile::Scope scope{Profile::Zone::BindStageBuffers};
