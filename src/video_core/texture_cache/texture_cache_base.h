@@ -391,6 +391,21 @@ public:
     /// Get the sampler id from the graphics/compute descriptor table in the specified index
     SamplerId GetSamplerId(u32 index, bool compute);
 
+    /// The graphics sampler table GetSamplerId(index, false) reads, and its change counter: the
+    /// ids it returned stay good while both are the same.
+    [[nodiscard]] const void* GraphicsSamplerTableKey() const noexcept {
+        return &channel_state->graphics_sampler_table;
+    }
+    [[nodiscard]] u64 GraphicsSamplerTableChanges() const noexcept {
+        return channel_state->graphics_sampler_table.changes;
+    }
+    /// Large ranges of graphics texture views (a 1,024-element texture array, say) repeat from
+    /// draw to draw. ReuseImageViewRange fills the ids FillImageViews resolved for the same header
+    /// indices earlier in this frame, while no view was removed, no header re-read and none of the
+    /// images needs preparing; KeepImageViewRange keeps a range FillImageViews just resolved.
+    [[nodiscard]] bool ReuseImageViewRange(std::span<ImageViewInOut> views);
+    void KeepImageViewRange(std::span<const ImageViewInOut> views);
+
     /// Return a constant reference to the given sampler id
     [[nodiscard]] const Sampler& GetSampler(SamplerId id) const noexcept;
 
@@ -1025,6 +1040,20 @@ private:
 
     u64 modification_tick = 0;
     u64 frame_tick = 0;
+
+    struct KeptViewRange {
+        std::vector<u32> indices;
+        std::vector<ImageViewId> ids;
+        std::vector<ImageViewInOut> distinct;
+        u64 frame{};
+        u64 removal_serial{};
+        u64 image_changes{};
+        u64 epoch{};
+        const void* image_table{};
+        const void* memory{};
+    };
+    std::unordered_map<u64, KeptViewRange> kept_view_ranges;
+    std::vector<u32> view_range_scratch;
 
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};
