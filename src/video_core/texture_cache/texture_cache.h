@@ -1884,43 +1884,58 @@ bool TextureCache<P>::PublishComputeCollisionImage(u32 index) {
 }
 
 template <class P>
-bool TextureCache<P>::ReuseImageViewRange(std::span<ImageViewInOut> views) {
+u64 TextureCache<P>::ViewRangeKey(std::span<const ImageViewInOut> views, u64 key) {
+    if (key != 0) {
+        return key;
+    }
     view_range_scratch.resize(views.size());
     for (size_t i = 0; i < views.size(); ++i) {
         view_range_scratch[i] = views[i].index;
     }
-    const u64 hash = Common::CityHash64(reinterpret_cast<const char*>(view_range_scratch.data()), views.size() * sizeof(u32));
-    const auto it = kept_view_ranges.find(hash);
+    return Common::CityHash64(reinterpret_cast<const char*>(view_range_scratch.data()),
+                              views.size() * sizeof(u32)) |
+           1;
+}
+
+template <class P>
+const std::vector<ImageViewInOut>* TextureCache<P>::ReuseImageViewRange(
+    std::span<ImageViewInOut> views, u64 key) {
+    const bool keyed = key != 0;
+    const auto it = kept_view_ranges.find(ViewRangeKey(views, key));
     if (it == kept_view_ranges.end()) {
-        return false;
+        return nullptr;
     }
     const KeptViewRange& kept = it->second;
     if (kept.frame != frame_tick || kept.removal_serial != image_view_removal_serial ||
         kept.epoch != scale_epoch ||
         kept.image_table != &channel_state->graphics_image_table ||
         kept.image_changes != channel_state->graphics_image_table.changes ||
-        kept.memory != gpu_memory || kept.indices != view_range_scratch ||
-        SampledViewsChange(kept.distinct)) {
-        return false;
+        kept.memory != gpu_memory || kept.ids.size() != views.size() ||
+        (!keyed && kept.indices != view_range_scratch) || SampledViewsChange(kept.distinct)) {
+        return nullptr;
     }
     for (size_t i = 0; i < views.size(); ++i) {
         views[i].id = kept.ids[i];
     }
-    return true;
+    return &kept.distinct;
 }
 
 template <class P>
-void TextureCache<P>::KeepImageViewRange(std::span<const ImageViewInOut> views) {
-    view_range_scratch.resize(views.size());
-    for (size_t i = 0; i < views.size(); ++i) {
-        view_range_scratch[i] = views[i].index;
+const std::vector<ImageViewInOut>* TextureCache<P>::KeepImageViewRange(
+    std::span<const ImageViewInOut> views, u64 key) {
+    const bool keyed = key != 0;
+    const u64 range_key = ViewRangeKey(views, key);
+    if (kept_view_ranges.size() >= 256 && !kept_view_ranges.contains(range_key)) {
+        // Ranges of this frame stay: the draw being configured may point at them.
+        std::erase_if(kept_view_ranges,
+                      [this](const auto& item) { return item.second.frame != frame_tick; });
     }
-    const u64 hash = Common::CityHash64(reinterpret_cast<const char*>(view_range_scratch.data()), views.size() * sizeof(u32));
-    if (kept_view_ranges.size() >= 64 && !kept_view_ranges.contains(hash)) {
-        kept_view_ranges.clear();
+    KeptViewRange& kept = kept_view_ranges[range_key];
+    if (keyed) {
+        kept.indices.clear();
+    } else {
+        kept.indices = view_range_scratch;
     }
-    KeptViewRange& kept = kept_view_ranges[hash];
-    kept.indices = view_range_scratch;
     kept.ids.resize(views.size());
     for (size_t i = 0; i < views.size(); ++i) {
         kept.ids[i] = views[i].id;
@@ -1938,6 +1953,7 @@ void TextureCache<P>::KeepImageViewRange(std::span<const ImageViewInOut> views) 
     kept.epoch = scale_epoch;
     kept.image_table = &channel_state->graphics_image_table;
     kept.memory = gpu_memory;
+    return &kept.distinct;
 }
 
 /// FillImageViews' table of the image views one pass visited, by texture header index.

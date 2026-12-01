@@ -403,8 +403,13 @@ public:
     /// draw to draw. ReuseImageViewRange fills the ids FillImageViews resolved for the same header
     /// indices earlier in this frame, while no view was removed, no header re-read and none of the
     /// images needs preparing; KeepImageViewRange keeps a range FillImageViews just resolved.
-    [[nodiscard]] bool ReuseImageViewRange(std::span<ImageViewInOut> views);
-    void KeepImageViewRange(std::span<const ImageViewInOut> views);
+    /// `key`: nonzero names the range's indices (the caller knows they are the same whenever
+    /// the key is), else the indices are hashed and compared. Both return the range's distinct
+    /// views (nullptr when nothing was reused), good until the next frame.
+    [[nodiscard]] const std::vector<ImageViewInOut>* ReuseImageViewRange(
+        std::span<ImageViewInOut> views, u64 key = 0);
+    const std::vector<ImageViewInOut>* KeepImageViewRange(std::span<const ImageViewInOut> views,
+                                                          u64 key = 0);
 
     /// Return a constant reference to the given sampler id
     [[nodiscard]] const Sampler& GetSampler(SamplerId id) const noexcept;
@@ -1053,6 +1058,7 @@ private:
         const void* memory{};
     };
     std::unordered_map<u64, KeptViewRange> kept_view_ranges;
+    u64 ViewRangeKey(std::span<const ImageViewInOut> views, u64 key);
     std::vector<u32> view_range_scratch;
 
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
