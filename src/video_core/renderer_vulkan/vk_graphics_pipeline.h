@@ -274,9 +274,17 @@ public:
         std::optional<f32> down_factor{};
         bool is_rescaling{};
         std::optional<bool> bind_pipeline{};
+        VkDescriptorSet separate_set{}; ///< Set 1: the large texture arrays, when any
     };
 
     void RecordPreparedBinding(const PreparedBinding& binding);
+
+private:
+    /// Sets current_separate_set to set 1 holding `refs` (none without set 1). False when no set
+    /// could be made: the draw is skipped.
+    bool BindSeparateSet(const SeparateArrayRefs& refs);
+
+public:
 
     /// EDEN_NX2_RENDER_UNLEND: the back's half of an unlent draw, by value.
     struct BackHalf {
@@ -508,6 +516,15 @@ private:
     std::array<u32, 5> enabled_uniform_buffer_masks{};
     VideoCommon::UniformBufferSizes uniform_buffer_sizes{};
     u32 num_descriptor_entries{};
+    /// Set 1 (Shader::IsSeparateTextureArray): its layout and bindings, which stages keep their
+    /// large texture arrays there, and the set the draw being configured binds (and the one the
+    /// delta draws keep).
+    VkDescriptorSetLayout separate_set_layout{};
+    DescriptorPool* separate_pool{};
+    std::vector<DescriptorLayoutBuilder::SeparateArray> separate_arrays;
+    std::array<bool, NUM_STAGES> stage_separates{};
+    VkDescriptorSet current_separate_set{};
+    VkDescriptorSet delta_separate_set{};
     size_t num_image_elements{};
     std::vector<SampledImage> sampled_images;
     u32 num_textures{};
