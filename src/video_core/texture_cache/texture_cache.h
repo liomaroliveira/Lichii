@@ -2955,7 +2955,12 @@ void TextureCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t siz
             // would miss it and make the 16K image again. Its tiles are brought up to date before
             // its next use instead.
             if (True(image.flags & ImageFlagBits::SparseTiles) && image.SparseTilesShareZeroBlock()) {
-                MarkSparseTilesPending(image, id, ImageFlagBits::SparseTilesRemapped);
+                // Tiles left unmapped need the reset; tiles only mapped need a reload.
+                Tegra::MemoryManager* const memory = GetFromID(as_id);
+                const bool mapped = memory != nullptr && memory->IsFullyMappedRange(gpu_addr, size);
+                MarkSparseTilesPending(image, id,
+                                       mapped ? ImageFlagBits::SparseTilesRemapped
+                                              : ImageFlagBits::SparseTilesUnmapped);
                 continue;
             }
         }
@@ -4105,9 +4110,25 @@ void TextureCache<P>::RefreshPendingSparseTiles() {
         if (image.address_space == current_address_space) {
             RefreshUnmappedSparseTiles(image, id, false);
         } else {
-            sparse_tiles_pending.push_back(id);
+            DropSparseTilesPending(image, id);
         }
     }
+}
+
+template <class P>
+void TextureCache<P>::DropSparseTilesPending(Image& image, ImageId image_id) {
+    // Another address space's lookup or use must not see it before its own mappings bring it up
+    // to date: it is Remapped, as UnmapGPUMemory makes any other image, and gets replaced.
+    image.flags &= ~(ImageFlagBits::SparseTilesUnmapped | ImageFlagBits::SparseTilesRemapped);
+    std::erase(sparse_tiles_pending, image_id);
+    if (False(image.flags & ImageFlagBits::CpuModified)) {
+        image.flags |= ImageFlagBits::CpuModified;
+        if (True(image.flags & ImageFlagBits::Tracked)) {
+            UntrackImage(image, image_id);
+        }
+    }
+    image.dirty_layers.clear();
+    image.flags |= ImageFlagBits::Remapped;
 }
 
 template <class P>
@@ -5089,6 +5110,9 @@ ImageId TextureCache<P>::InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
 template <class P>
 ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DAddr cpu_addr) {
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::TextureCache};
+    if (!sparse_tiles_pending.empty()) {
+        RefreshPendingSparseTiles();
+    }
     ImageInfo new_info = info;
     const size_t size_bytes = CalculateGuestSizeInBytes(new_info);
     const bool broken_views = runtime.HasBrokenTextureViewFormats();
@@ -6528,7 +6552,11 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
     Image& image = slot_images[image_id];
     if (True(image.flags &
              (ImageFlagBits::SparseTilesUnmapped | ImageFlagBits::SparseTilesRemapped))) {
-        RefreshUnmappedSparseTiles(image, image_id, true);
+        if (image.address_space == current_address_space) {
+            RefreshUnmappedSparseTiles(image, image_id, true);
+        } else {
+            DropSparseTilesPending(image, image_id);
+        }
     }
     if (is_modification && !invalidate && !async_overlap_downloads.empty() &&
         WritebackWouldReload(image)) {

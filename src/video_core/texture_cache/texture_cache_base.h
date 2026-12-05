@@ -280,8 +280,12 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     void MarkSparseTilesPending(Image& image, ImageId image_id, ImageFlagBits flag);
 
     /// Refreshes the queued images of the current address space, so that a lookup finds them over
-    /// the memory mapped now.
+    /// the memory mapped now, and drops the others (DropSparseTilesPending).
     void RefreshPendingSparseTiles();
+
+    /// Gives up refreshing a queued image in place: it is Remapped like any other image whose
+    /// mapping changed.
+    void DropSparseTilesPending(Image& image, ImageId image_id);
 
     /// Removes the image from the alias and overlap lists of every image in its own lists.
     void DetachAliasesAndOverlaps(ImageBase& image, ImageId image_id);

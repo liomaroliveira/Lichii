@@ -759,6 +759,61 @@ TEST_CASE("A fresh lookup finds a kept sparse image after its tiles are remapped
     CHECK(image.gpu_bytes.at(0) == 0x11);
 }
 
+TEST_CASE("A GMMU unmap resets a kept sparse image's tiles on its next use",
+          "[video_core][texture_cache][sparse_tile_unmap]") {
+    using VideoCommon::ImageFlagBits;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.size = {32, 8, 1};
+    info.native_tiling = true;
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, info, gpu_addr, cpu_addr);
+    auto& image = Access::Image(cache, id);
+    image.flags |= ImageFlagBits::SparseTiles | ImageFlagBits::Unbacked;
+    image.flags &= ~ImageFlagBits::CpuModified;
+    image.shares_zero_tile = true;
+    image.gpu_bytes.assign(info.size.width * info.size.height * 4, 0x55);
+
+    f.memory->Unmap(gpu_addr, 0x10000);
+    cache.UnmapGPUMemory(f.memory->GetID(), gpu_addr, 0x10000);
+    CHECK(True(image.flags & ImageFlagBits::SparseTilesUnmapped));
+    CHECK_FALSE(True(image.flags & ImageFlagBits::Remapped));
+    Access::PrepareRead(cache, id);
+    CHECK(image.tile_reset_attempts == 1);
+    CHECK(image.gpu_bytes.at(0) == 0);
+}
+
+TEST_CASE("Another address space drops a kept sparse image's pending refresh",
+          "[video_core][texture_cache][sparse_tile_unmap]") {
+    using VideoCommon::ImageFlagBits;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.size = {32, 8, 1};
+    info.native_tiling = true;
+    const auto id = Access::Insert(cache, info, gpu_addr, cpu_addr);
+    auto& image = Access::Image(cache, id);
+    image.flags |= ImageFlagBits::SparseTiles | ImageFlagBits::Unbacked;
+    image.flags &= ~ImageFlagBits::CpuModified;
+    image.shares_zero_tile = true;
+    cache.UnmapGPUMemory(f.memory->GetID(), gpu_addr, 0x10000);
+    REQUIRE(True(image.flags & ImageFlagBits::SparseTilesRemapped));
+
+    const size_t owner = image.address_space;
+    image.address_space = owner + 1;
+    CHECK_FALSE(Access::Find(cache, info, gpu_addr) == id);
+    CHECK(True(image.flags & ImageFlagBits::Remapped));
+    CHECK_FALSE(True(image.flags & ImageFlagBits::SparseTilesRemapped));
+    CHECK(True(image.flags & ImageFlagBits::CpuModified));
+    CHECK(image.tile_reset_attempts == 0);
+    image.address_space = owner;
+}
+
 TEST_CASE("Backing a sparse image whole settles its pending tile reset",
           "[video_core][texture_cache][sparse_tile_unmap]") {
     using VideoCommon::ImageFlagBits;
