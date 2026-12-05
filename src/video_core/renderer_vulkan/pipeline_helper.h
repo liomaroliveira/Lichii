@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <optional>
@@ -614,8 +615,8 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
             // set 1 instead of its set 0 entries.
             static thread_local std::vector<u64> pairs;
             static thread_local std::unordered_map<u64, KeptArrayDescriptors> kept_arrays;
-            static thread_local std::unordered_map<u64, u64> kept_by_fill;
-            static thread_local u64 next_serial{};
+            static thread_local std::unordered_map<u64, std::pair<u64, u64>> kept_by_fill;
+            static std::atomic<u64> next_serial{};
             const u64 kind = (u64{static_cast<u32>(desc.type)} << 2) | (desc.is_depth ? 1 : 0) |
                              (desc.handle_program != ~0U ? 2 : 0);
             const u64 fill_key =
@@ -635,9 +636,10 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
             if (fill_key != 0) {
                 // The same fill serial: the same views and samplers as when it was linked.
                 if (const auto link = kept_by_fill.find(fill_lookup); link != kept_by_fill.end()) {
-                    if (const auto it = kept_arrays.find(link->second);
-                        it != kept_arrays.end() && fresh(it->second)) {
-                        array_key = link->second;
+                    const auto [key, serial] = link->second;
+                    if (const auto it = kept_arrays.find(key);
+                        it != kept_arrays.end() && it->second.serial == serial && fresh(it->second)) {
+                        array_key = key;
                         linked = true;
                     }
                 }
@@ -650,6 +652,12 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                 array_key = Common::CityHash64(reinterpret_cast<const char*>(pairs.data()),
                                                pairs.size() * sizeof(u64)) ^
                             (kind * 0x9E3779B97F4A7C15ULL);
+                for (auto it = kept_arrays.find(array_key);
+                     it != kept_arrays.end() &&
+                     (it->second.kind != kind || it->second.pairs != pairs);
+                     it = kept_arrays.find(array_key)) {
+                    ++array_key;
+                }
             }
             const u64 draw = separate != nullptr ? separate->draw : 0;
             if (kept_arrays.size() >= 64 && !kept_arrays.contains(array_key)) {
@@ -700,7 +708,7 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                 kept.scale_epoch = texture_cache.ScaleEpoch();
                 kept.sampler_table = texture_cache.GraphicsSamplerTableKey();
                 kept.sampler_changes = texture_cache.GraphicsSamplerTableChanges();
-                kept.serial = ++next_serial;
+                kept.serial = next_serial.fetch_add(1, std::memory_order_relaxed) + 1;
                 kept.valid = true;
             }
             kept.last_draw = draw;
@@ -708,7 +716,7 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                 if (kept_by_fill.size() >= 1024) {
                     kept_by_fill.clear();
                 }
-                kept_by_fill[fill_lookup] = array_key;
+                kept_by_fill[fill_lookup] = {array_key, kept.serial};
             }
             if (separate != nullptr) {
                 separate->arrays.push_back({kept.serial, &kept.entries});
