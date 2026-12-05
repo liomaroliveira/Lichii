@@ -23,10 +23,49 @@
 #include "video_core/control/channel_state.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_null/null_rasterizer.h"
+#include "video_core/texture_cache/descriptor_table.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/textures/decoders.h"
 
 namespace {
+
+TEST_CASE("Kept descriptor bytes detect in-place edits across page boundaries",
+          "[video_core][texture_cache][descriptor_snapshot]") {
+    constexpr size_t page_size = Core::Memory::LICHII_PAGESIZE;
+    constexpr GPUVAddr base = page_size - 2;
+    struct Memory {
+        std::array<u8, page_size * 2> bytes{};
+
+        const u8* GetPointer(GPUVAddr addr) const { return bytes.data() + addr; }
+        void ReadBlockUnsafe(GPUVAddr addr, void* target, size_t size) const {
+            std::memcpy(target, GetPointer(addr), size);
+        }
+    } memory;
+    VideoCommon::DescriptorTable<u32> table;
+    table.Refresh(base, 4);
+    REQUIRE(table.Read(memory, 0).second);
+    REQUIRE(table.Read(memory, 1).second);
+    REQUIRE(table.Read(memory, 3).second);
+    VideoCommon::DescriptorTable<u32>::Snapshot snapshot;
+    const auto capture = [&] {
+        std::array indices{3U, 0U, 1U, 0U};
+        table.CaptureSnapshot(indices, snapshot);
+    };
+    capture();
+    REQUIRE(table.MatchesSnapshot(memory, snapshot));
+
+    memory.bytes[base + 2 * sizeof(u32)] = 1;
+    CHECK(table.MatchesSnapshot(memory, snapshot));
+    memory.bytes[page_size] = 1;
+    CHECK_FALSE(table.MatchesSnapshot(memory, snapshot));
+    REQUIRE(table.Read(memory, 0).second);
+    CHECK_FALSE(table.MatchesSnapshot(memory, snapshot));
+    capture();
+    CHECK(table.MatchesSnapshot(memory, snapshot));
+    table.Retry(1);
+    capture();
+    CHECK_FALSE(table.MatchesSnapshot(memory, snapshot));
+}
 
 struct TestAsyncBuffer {
     std::span<u8> mapped_span;
