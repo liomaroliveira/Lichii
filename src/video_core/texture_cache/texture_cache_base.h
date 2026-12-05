@@ -391,13 +391,29 @@ public:
     /// Get the sampler id from the graphics/compute descriptor table in the specified index
     SamplerId GetSamplerId(u32 index, bool compute);
 
-    /// The graphics sampler table GetSamplerId(index, false) reads, and its change counter: the
-    /// ids it returned stay good while both are the same.
+    /// The graphics sampler table GetSamplerId(index, false) reads, and its binding generation.
     [[nodiscard]] const void* GraphicsSamplerTableKey() const noexcept {
         return &channel_state->graphics_sampler_table;
     }
     [[nodiscard]] u64 GraphicsSamplerTableChanges() const noexcept {
         return channel_state->graphics_sampler_table.changes;
+    }
+    using SamplerSnapshot = typename DescriptorTable<Tegra::Texture::TSCEntry, SamplerId>::Snapshot;
+
+    void CaptureGraphicsSamplers(std::span<u32> indices, std::span<const SamplerId> ids,
+                                 SamplerSnapshot& snapshot) const {
+        const auto& table = channel_state->graphics_sampler_table;
+        for (size_t i = 0; i < indices.size(); ++i) {
+            if (table.ContainsIndex(indices[i]) && table.bound_ids[indices[i]] != ids[i]) {
+                snapshot.valid = false;
+                return;
+            }
+        }
+        table.CaptureSnapshot(indices, snapshot);
+    }
+
+    [[nodiscard]] bool GraphicsSamplersMatch(const SamplerSnapshot& snapshot) const noexcept {
+        return channel_state->graphics_sampler_table.MatchesSnapshot(*gpu_memory, snapshot);
     }
     /// Large ranges of graphics texture views (a 1,024-element texture array, say) repeat from
     /// draw to draw. ReuseImageViewRange fills the ids FillImageViews resolved for the same header
@@ -1051,6 +1067,7 @@ private:
         std::vector<u32> indices;
         std::vector<ImageViewId> ids;
         std::vector<ImageViewInOut> distinct;
+        typename DescriptorTable<Tegra::Texture::TICEntry, ImageViewId>::Snapshot headers;
         u64 frame{};
         std::optional<u64> sampling_serial; ///< Set only when `distinct` needs no preparing
         u64 fill_serial{};     ///< New whenever `ids` are
@@ -1063,6 +1080,7 @@ private:
     std::unordered_map<u64, KeptViewRange> kept_view_ranges;
     u64 ViewRangeKey(std::span<const ImageViewInOut> views, u64 key);
     std::vector<u32> view_range_scratch;
+    std::vector<u32> view_header_scratch;
     u64 next_fill_serial{};
 
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
