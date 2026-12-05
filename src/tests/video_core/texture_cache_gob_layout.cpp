@@ -641,11 +641,16 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     Tegra::Nx2SparseBlockWritten(gpu_addr, 0);
     DAddr backing = cpu_addr;
     bool moved = false;
+    bool gmmu_unmap = false;
     SECTION("The same device memory stays mapped") {}
     SECTION("The GPU range moves to other device memory") {
         moved = true;
         backing = cpu_addr + 0x10000;
         f.memory->Map(gpu_addr, backing, 0x10000, Tegra::PTEKind::PITCH, true);
+        SECTION("Mapped over the old mapping") {}
+        SECTION("Unmapped from the GMMU first") {
+            gmmu_unmap = true;
+        }
     }
     f.bytes[backing - cpu_addr] = 0x11;
     Access::LinkOverlap(cache, id, other_id);
@@ -655,7 +660,7 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     other.flags |= ImageFlagBits::Alias;
 
     cache.UnmapMemory(cpu_addr + gob_bytes, gob_bytes);
-    if (moved) {
+    if (gmmu_unmap) {
         cache.UnmapGPUMemory(f.memory->GetID(), gpu_addr, 0x10000);
         REQUIRE(True(image.flags & ImageFlagBits::Remapped));
     }
@@ -683,6 +688,7 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     CHECK(other.overlapping_images.size() == (moved ? 0 : 1));
     CHECK(True(image.flags & ImageFlagBits::Alias) == !moved);
     CHECK(True(other.flags & ImageFlagBits::Alias) == !moved);
+    CHECK(True(image.flags & ImageFlagBits::Remapped) == moved);
 
     Access::PrepareRead(cache, id);
     CHECK(image.tile_reset_attempts == 2);

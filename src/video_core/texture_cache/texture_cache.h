@@ -4090,19 +4090,20 @@ void TextureCache<P>::RefreshUnmappedSparseTiles(Image& image, ImageId image_id)
         if (tracked) {
             UntrackImage(image, image_id);
         }
+        using Segment = std::tuple<GPUVAddr, DAddr, size_t>;
+        std::vector<Segment> old_backing;
+        if (True(image.flags & ImageFlagBits::Sparse)) {
+            for (const ImageMapId map_id : sparse_views.at(image_id)) {
+                const ImageMapView& map = slot_map_views[map_id];
+                old_backing.emplace_back(map.gpu_addr, map.cpu_addr, map.size);
+            }
+        } else {
+            old_backing.emplace_back(image.gpu_addr, image.cpu_addr, image.guest_size_bytes);
+        }
         UnregisterImage(image_id);
         total_used_memory -= (std::min)(total_used_memory, ImageMemoryBytes(image));
         // Its GPU range may map other device memory now: take the address and the mapping's
-        // shape from the mappings now, as JoinImages would. Only a GMMU change (Remapped) moves
-        // it; then the aliases and overlaps found over the old memory go, and the next lookup
-        // that misses it makes a new image, which JoinImages links and this one is dropped for.
-        if (True(image.flags & ImageFlagBits::Remapped)) {
-            DetachAliasesAndOverlaps(image, image_id);
-            image.aliased_images.clear();
-            image.overlapping_images.clear();
-            image.CheckAliasState();
-            image.CheckBadOverlapState();
-        }
+        // shape from the mappings now, as JoinImages would.
         if (const std::optional<DAddr> cpu_addr =
                 ImageCpuAddress(image.gpu_addr, image.guest_size_bytes)) {
             image.cpu_addr = *cpu_addr;
@@ -4114,6 +4115,25 @@ void TextureCache<P>::RefreshUnmappedSparseTiles(Image& image, ImageId image_id)
             if (image.info.is_sparse) {
                 image.flags |= ImageFlagBits::Sparse;
             }
+        }
+        std::vector<Segment> new_backing;
+        if (True(image.flags & ImageFlagBits::Sparse)) {
+            ForEachSparseSegment(image, [&](GPUVAddr gpu_addr, DAddr cpu_addr, size_t size) {
+                new_backing.emplace_back(gpu_addr, cpu_addr, size);
+            });
+        } else {
+            new_backing.emplace_back(image.gpu_addr, image.cpu_addr, image.guest_size_bytes);
+        }
+        if (True(image.flags & ImageFlagBits::Remapped) || new_backing != old_backing) {
+            // The aliases and overlaps were found over other memory. Like any image whose
+            // mapping changed, it is Remapped: the next lookup that misses it makes a new image,
+            // which JoinImages links and this one is dropped for.
+            DetachAliasesAndOverlaps(image, image_id);
+            image.aliased_images.clear();
+            image.overlapping_images.clear();
+            image.CheckAliasState();
+            image.CheckBadOverlapState();
+            image.flags |= ImageFlagBits::Remapped;
         }
         if (!image.ResetTiles()) {
             LOG_WARNING(HW_GPU, "Sparse tiled image {:#x}: could not reset its blocks",
