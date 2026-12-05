@@ -2101,7 +2101,8 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
     size_t fragment_entry{};
     // Push the entries kept for delta_views instead of resolving every view and sampler again;
     // with EDEN_NX2_DELTA_DESCRIPTORS_VERIFY resolve them and compare.
-    const bool kept_usable = kept_images_valid && kept_scale_epoch == texture_cache.ScaleEpoch();
+    const bool kept_usable = kept_images_valid && kept_scale_epoch == texture_cache.ScaleEpoch() &&
+                             texture_cache.GetRuntime().OcarinaFsrLodBias() == 0.0f;
     current_separate_set = delta_separate_set.lock();
     const bool replay_images = kept_usable && !delta_descriptors_verify &&
                                (!separate_set_layout || current_separate_set);

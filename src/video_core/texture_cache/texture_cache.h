@@ -6211,6 +6211,7 @@ void TextureCache<P>::DropImageView(ImageViewId image_view_id) {
     RemoveFramebuffers(dropped);
     sentenced_image_view.Push(std::move(slot_image_views[image_view_id]));
     slot_image_views.erase(image_view_id);
+    ++image_view_removal_serial;
     const auto index =
         std::ranges::find(image.image_view_ids, image_view_id) - image.image_view_ids.begin();
     image.image_view_ids.erase(image.image_view_ids.begin() + index);

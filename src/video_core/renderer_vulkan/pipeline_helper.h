@@ -607,6 +607,7 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                     texture_cache.IsRescaling(image_view)};
         };
         if (Shader::IsSeparateTextureArray(desc)) {
+            const bool stable_samplers = texture_cache.GetRuntime().OcarinaFsrLodBias() == 0.0f;
             // The same array of views and samplers (the same table bound to many draws) takes
             // the entries it had before, while no view went away, no image changed its scale
             // and the sampler table is the same. In set 1 (`separate`) they go to the draw's
@@ -623,7 +624,7 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                     : 0;
             const u64 fill_lookup = (fill_key * 0x9E3779B97F4A7C15ULL) ^ kind;
             const auto fresh = [&](const KeptArrayDescriptors& kept) {
-                return kept.valid && kept.kind == kind &&
+                return stable_samplers && kept.valid && kept.kind == kind &&
                        kept.removal_serial == texture_cache.ImageViewRemovalSerial() &&
                        kept.scale_epoch == texture_cache.ScaleEpoch() &&
                        kept.sampler_table == texture_cache.GraphicsSamplerTableKey() &&
