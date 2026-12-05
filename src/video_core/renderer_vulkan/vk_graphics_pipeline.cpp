@@ -2332,16 +2332,15 @@ bool GraphicsPipeline::CheckColorFeedbackLoop(
             if (!id) {
                 continue;
             }
-            const ImageView* const sampled = views_retired
-                ? texture_cache.GetImageViewIfCurrent(id, texture_cache.ImageViewGeneration(id))
-                : &texture_cache.GetImageView(id);
+            const ImageView* const sampled = views_retired ? texture_cache.TryGetImageView(id)
+                                                           : &texture_cache.GetImageView(id);
             if (!sampled || sampled->format != format) {
                 continue;
             }
-            // Do not replace a null/fallback descriptor with a real image.
+            // A reused slot or fallback descriptor can refer to a different Vulkan view.
             const VkImageView original = separate ? current_separate_set->images[entry].imageView
                 : guest_descriptor_queue.UpdateData()[entry].image.imageView;
-            if (original != sampled->Handle(desc.type)) {
+            if (!original || original != sampled->Handle(desc.type)) {
                 continue;
             }
             VkImageView snapshot{};

@@ -320,6 +320,10 @@ public:
     /// Return a reference to the given image view id
     [[nodiscard]] ImageView& GetImageView(ImageViewId id) noexcept;
 
+    [[nodiscard]] ImageView* TryGetImageView(ImageViewId id) noexcept {
+        return slot_image_views.contains(id) ? &slot_image_views[id] : nullptr;
+    }
+
     [[nodiscard]] u32 ImageViewGeneration(ImageViewId id) const noexcept {
         return slot_image_views.Generation(id);
     }
