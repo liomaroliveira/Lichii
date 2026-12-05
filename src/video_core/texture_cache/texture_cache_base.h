@@ -269,8 +269,17 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// SparseTiles images: binds and uploads the parts written since the last upload.
     void RefreshSparseTiles(Image& image);
 
-    /// Brings a SparseTilesUnmapped image up to date with the tiles mapped now (see the flag).
+    /// Brings a SparseTilesUnmapped or SparseTilesRemapped image up to date with the tiles mapped
+    /// now (see the flags).
     void RefreshUnmappedSparseTiles(Image& image, ImageId image_id);
+
+    /// Sets a SparseTilesUnmapped or SparseTilesRemapped flag and queues the image for
+    /// RefreshPendingSparseTiles.
+    void MarkSparseTilesPending(Image& image, ImageId image_id, ImageFlagBits flag);
+
+    /// Refreshes the queued images of the current address space, so that a lookup finds them over
+    /// the memory mapped now.
+    void RefreshPendingSparseTiles();
 
     /// Removes the image from the alias and overlap lists of every image in its own lists.
     void DetachAliasesAndOverlaps(ImageBase& image, ImageId image_id);
@@ -1072,7 +1081,8 @@ private:
 
     u64 modification_tick = 0;
     u64 frame_tick = 0;
-    u64 sparse_tiles_refreshed = 0; ///< SparseTilesUnmapped images brought up to date
+    u64 sparse_tiles_refreshed = 0; ///< Sparse tiled images brought up to date in place
+    std::vector<ImageId> sparse_tiles_pending; ///< Queued by MarkSparseTilesPending
 
     struct KeptViewRange {
         std::vector<u32> indices;

@@ -2921,7 +2921,7 @@ void TextureCache<P>::UnmapMemory(DAddr cpu_addr, size_t size) {
             // image bound block by block to a zeroed block, then waited on) stalled ~0.75 s each on
             // AMD. The image stays; its tiles are brought up to date before its next use.
             if (True(image.flags & ImageFlagBits::SparseTiles) && image.SparseTilesShareZeroBlock()) {
-                image.flags |= ImageFlagBits::SparseTilesUnmapped;
+                MarkSparseTilesPending(image, id, ImageFlagBits::SparseTilesUnmapped);
                 continue;
             }
         }
@@ -2949,6 +2949,16 @@ void TextureCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t siz
     }
     for (const ImageId id : deleted_images) {
         Image& image = slot_images[id];
+        if constexpr (requires { &Image::ResetTiles; }) {
+            // As Eglantine c6d2acd37a leaves unbacked images out: a sparse tiled image kept across
+            // tile unmaps is not Remapped when its tiles are mapped or unmapped, or every lookup
+            // would miss it and make the 16K image again. Its tiles are brought up to date before
+            // its next use instead.
+            if (True(image.flags & ImageFlagBits::SparseTiles) && image.SparseTilesShareZeroBlock()) {
+                MarkSparseTilesPending(image, id, ImageFlagBits::SparseTilesRemapped);
+                continue;
+            }
+        }
         if (False(image.flags & ImageFlagBits::CpuModified)) {
             image.flags |= ImageFlagBits::CpuModified;
             NoteSamplingChange();
@@ -4081,8 +4091,31 @@ void TextureCache<P>::DetachAliasesAndOverlaps(ImageBase& image, ImageId image_i
 }
 
 template <class P>
+void TextureCache<P>::MarkSparseTilesPending(Image& image, ImageId image_id, ImageFlagBits flag) {
+    image.flags |= flag;
+    if (std::ranges::find(sparse_tiles_pending, image_id) == sparse_tiles_pending.end()) {
+        sparse_tiles_pending.push_back(image_id);
+    }
+}
+
+template <class P>
+void TextureCache<P>::RefreshPendingSparseTiles() {
+    for (const ImageId id : std::exchange(sparse_tiles_pending, {})) {
+        Image& image = slot_images[id];
+        if (image.address_space == current_address_space) {
+            RefreshUnmappedSparseTiles(image, id);
+        } else {
+            sparse_tiles_pending.push_back(id);
+        }
+    }
+}
+
+template <class P>
 void TextureCache<P>::RefreshUnmappedSparseTiles(Image& image, ImageId image_id) {
-    image.flags &= ~ImageFlagBits::SparseTilesUnmapped;
+    // Tiles mapped since need no reset; tiles unmapped do (their blocks still hold data).
+    const bool reset = True(image.flags & ImageFlagBits::SparseTilesUnmapped);
+    image.flags &= ~(ImageFlagBits::SparseTilesUnmapped | ImageFlagBits::SparseTilesRemapped);
+    std::erase(sparse_tiles_pending, image_id);
     if constexpr (requires { &Image::ResetTiles; }) {
         // Its views of guest memory are made again from the mappings now, its blocks go back to
         // the zeroed one, and every tile mapped now is loaded: what a new image would get.
@@ -4124,21 +4157,29 @@ void TextureCache<P>::RefreshUnmappedSparseTiles(Image& image, ImageId image_id)
         } else {
             new_backing.emplace_back(image.gpu_addr, image.cpu_addr, image.guest_size_bytes);
         }
-        if (True(image.flags & ImageFlagBits::Remapped) || new_backing != old_backing) {
-            // The aliases and overlaps were found over other memory. Like any image whose
-            // mapping changed, it is Remapped: the next lookup that misses it makes a new image,
-            // which JoinImages links and this one is dropped for.
+        if (new_backing != old_backing) {
+            // The aliases and overlaps were found over other memory. Where another image covers
+            // the memory mapped now, it is Remapped like any image whose mapping changed: the
+            // next lookup makes a new image, which JoinImages links and this one is dropped for.
             DetachAliasesAndOverlaps(image, image_id);
             image.aliased_images.clear();
             image.overlapping_images.clear();
             image.CheckAliasState();
             image.CheckBadOverlapState();
-            image.flags |= ImageFlagBits::Remapped;
+            const bool covered = std::ranges::any_of(new_backing, [&](const Segment& segment) {
+                bool found = false;
+                ForEachImageInRegion(std::get<1>(segment), std::get<2>(segment),
+                                     [&](ImageId, ImageBase&) { return found = true; });
+                return found;
+            });
+            if (covered) {
+                image.flags |= ImageFlagBits::Remapped;
+            }
         }
-        if (!image.ResetTiles()) {
+        if (reset && !image.ResetTiles()) {
             LOG_WARNING(HW_GPU, "Sparse tiled image {:#x}: could not reset its blocks",
                         image.gpu_addr);
-            // Retried on the next use.
+            // Retried on the next use (not on lookups, which would wait for the GPU each time).
             image.flags |= ImageFlagBits::SparseTilesUnmapped;
         }
         RegisterImage(image_id);
@@ -4150,9 +4191,8 @@ void TextureCache<P>::RefreshUnmappedSparseTiles(Image& image, ImageId image_id)
         ++sparse_tiles_refreshed;
         static u32 logged{};
         if (logged++ < 16 || (sparse_tiles_refreshed & 63) == 0) {
-            LOG_INFO(HW_GPU,
-                     "Sparse tiled image {:#x}: tiles unmapped, reloaded in place ({} so far)",
-                     image.gpu_addr, sparse_tiles_refreshed);
+            LOG_INFO(HW_GPU, "Sparse tiled image {:#x}: tiles {}, reloaded in place ({} so far)",
+                     image.gpu_addr, reset ? "unmapped" : "remapped", sparse_tiles_refreshed);
         }
     }
 }
@@ -4543,6 +4583,9 @@ ImageId TextureCache<P>::FindOrInsertImage(const ImageInfo& info, GPUVAddr gpu_a
 template <class P>
 ImageId TextureCache<P>::FindImage(const ImageInfo& info, GPUVAddr gpu_addr,
                                    RelaxedOptions options, bool* retry) {
+    if (!sparse_tiles_pending.empty()) {
+        RefreshPendingSparseTiles();
+    }
     const size_t size = CalculateGuestSizeInBytes(info);
     const std::optional<DAddr> cpu_addr = ImageCpuAddress(gpu_addr, size);
     if (!cpu_addr) {
@@ -6121,6 +6164,7 @@ template <class P>
 void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     const StutterTrace::SiteScope site{StutterTrace::Site::ImageDelete};
     ImageBase& image = slot_images[image_id];
+    std::erase(sparse_tiles_pending, image_id);
     ++images_deleted;
     ++churn.deleted;
     {
@@ -6477,7 +6521,8 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
         }
     }
     Image& image = slot_images[image_id];
-    if (True(image.flags & ImageFlagBits::SparseTilesUnmapped)) {
+    if (True(image.flags &
+             (ImageFlagBits::SparseTilesUnmapped | ImageFlagBits::SparseTilesRemapped))) {
         RefreshUnmappedSparseTiles(image, image_id);
     }
     if (is_modification && !invalidate && !async_overlap_downloads.empty() &&
@@ -6507,7 +6552,9 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
                          image.gpu_addr);
                 if (BackSparseTilesWhole(image)) {
                     // Cleared and reloaded whole: nothing is left for a pending reset to do.
-                    image.flags &= ~ImageFlagBits::SparseTilesUnmapped;
+                    image.flags &= ~(ImageFlagBits::SparseTilesUnmapped |
+                                     ImageFlagBits::SparseTilesRemapped);
+                    std::erase(sparse_tiles_pending, image_id);
                     image.dirty_ranges.clear();
                     RefreshSparseTiles(image);
                 } else {
