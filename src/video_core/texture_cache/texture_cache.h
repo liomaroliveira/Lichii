@@ -4058,6 +4058,29 @@ void TextureCache<P>::MarkRangeWritten(Image& image, DAddr cpu_addr, size_t size
 }
 
 template <class P>
+void TextureCache<P>::DetachAliasesAndOverlaps(ImageBase& image, ImageId image_id) {
+    for (const AliasedImage& alias : image.aliased_images) {
+        ImageBase& other_image = slot_images[alias.id];
+        [[maybe_unused]] const size_t num_removed_aliases =
+            std::erase_if(other_image.aliased_images, [image_id](const AliasedImage& other_alias) {
+                return other_alias.id == image_id;
+            });
+        other_image.CheckAliasState();
+        ASSERT_MSG(num_removed_aliases == 1, "Invalid number of removed aliases: {}",
+                   num_removed_aliases);
+    }
+    for (const ImageId overlap_id : image.overlapping_images) {
+        ImageBase& other_image = slot_images[overlap_id];
+        [[maybe_unused]] const size_t num_removed_overlaps = std::erase_if(
+            other_image.overlapping_images,
+            [image_id](const ImageId other_overlap_id) { return other_overlap_id == image_id; });
+        other_image.CheckBadOverlapState();
+        ASSERT_MSG(num_removed_overlaps == 1, "Invalid number of removed overlapps: {}",
+                   num_removed_overlaps);
+    }
+}
+
+template <class P>
 void TextureCache<P>::RefreshUnmappedSparseTiles(Image& image, ImageId image_id) {
     image.flags &= ~ImageFlagBits::SparseTilesUnmapped;
     if constexpr (requires { &Image::ResetTiles; }) {
@@ -4070,7 +4093,13 @@ void TextureCache<P>::RefreshUnmappedSparseTiles(Image& image, ImageId image_id)
         UnregisterImage(image_id);
         total_used_memory -= (std::min)(total_used_memory, ImageMemoryBytes(image));
         // Its GPU range may map other device memory now: take the address and the mapping's
-        // shape from the mappings now, as JoinImages would.
+        // shape from the mappings now, as JoinImages would, and drop the aliases and overlaps
+        // found over the old memory.
+        DetachAliasesAndOverlaps(image, image_id);
+        image.aliased_images.clear();
+        image.overlapping_images.clear();
+        image.CheckAliasState();
+        image.CheckBadOverlapState();
         if (const std::optional<DAddr> cpu_addr =
                 ImageCpuAddress(image.gpu_addr, image.guest_size_bytes)) {
             image.cpu_addr = *cpu_addr;
@@ -6155,25 +6184,7 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     RemoveImageViewReferences(image_view_ids);
     RemoveFramebuffers(image_view_ids);
 
-    for (const AliasedImage& alias : image.aliased_images) {
-        ImageBase& other_image = slot_images[alias.id];
-        [[maybe_unused]] const size_t num_removed_aliases =
-            std::erase_if(other_image.aliased_images, [image_id](const AliasedImage& other_alias) {
-                return other_alias.id == image_id;
-            });
-        other_image.CheckAliasState();
-        ASSERT_MSG(num_removed_aliases == 1, "Invalid number of removed aliases: {}",
-                   num_removed_aliases);
-    }
-    for (const ImageId overlap_id : image.overlapping_images) {
-        ImageBase& other_image = slot_images[overlap_id];
-        [[maybe_unused]] const size_t num_removed_overlaps = std::erase_if(
-            other_image.overlapping_images,
-            [image_id](const ImageId other_overlap_id) { return other_overlap_id == image_id; });
-        other_image.CheckBadOverlapState();
-        ASSERT_MSG(num_removed_overlaps == 1, "Invalid number of removed overlapps: {}",
-                   num_removed_overlaps);
-    }
+    DetachAliasesAndOverlaps(image, image_id);
     for (const ImageViewId image_view_id : image_view_ids) {
         if (!immediate_delete) {
             sentenced_image_view.Push(std::move(slot_image_views[image_view_id]));
