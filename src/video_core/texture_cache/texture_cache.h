@@ -4103,7 +4103,7 @@ void TextureCache<P>::RefreshPendingSparseTiles() {
     for (const ImageId id : std::exchange(sparse_tiles_pending, {})) {
         Image& image = slot_images[id];
         if (image.address_space == current_address_space) {
-            RefreshUnmappedSparseTiles(image, id);
+            RefreshUnmappedSparseTiles(image, id, false);
         } else {
             sparse_tiles_pending.push_back(id);
         }
@@ -4111,10 +4111,15 @@ void TextureCache<P>::RefreshPendingSparseTiles() {
 }
 
 template <class P>
-void TextureCache<P>::RefreshUnmappedSparseTiles(Image& image, ImageId image_id) {
+void TextureCache<P>::RefreshUnmappedSparseTiles(Image& image, ImageId image_id,
+                                                 bool allow_reset) {
     // Tiles mapped since need no reset; tiles unmapped do (their blocks still hold data).
-    const bool reset = True(image.flags & ImageFlagBits::SparseTilesUnmapped);
+    const bool unmapped = True(image.flags & ImageFlagBits::SparseTilesUnmapped);
+    const bool reset = unmapped && allow_reset;
     image.flags &= ~(ImageFlagBits::SparseTilesUnmapped | ImageFlagBits::SparseTilesRemapped);
+    if (unmapped && !reset) {
+        image.flags |= ImageFlagBits::SparseTilesUnmapped;
+    }
     std::erase(sparse_tiles_pending, image_id);
     if constexpr (requires { &Image::ResetTiles; }) {
         // Its views of guest memory are made again from the mappings now, its blocks go back to
@@ -6523,7 +6528,7 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
     Image& image = slot_images[image_id];
     if (True(image.flags &
              (ImageFlagBits::SparseTilesUnmapped | ImageFlagBits::SparseTilesRemapped))) {
-        RefreshUnmappedSparseTiles(image, image_id);
+        RefreshUnmappedSparseTiles(image, image_id, true);
     }
     if (is_modification && !invalidate && !async_overlap_downloads.empty() &&
         WritebackWouldReload(image)) {

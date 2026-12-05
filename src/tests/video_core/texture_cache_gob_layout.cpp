@@ -665,6 +665,13 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     REQUIRE(True(image.flags & ImageFlagBits::SparseTilesUnmapped));
     REQUIRE(True(image.flags & ImageFlagBits::Registered));
 
+    // A lookup moves it onto the memory mapped now but leaves the reset, which waits for the
+    // GPU, to its next use.
+    Access::Find(cache, info, gpu_addr);
+    CHECK(image.tile_reset_attempts == 0);
+    CHECK(True(image.flags & ImageFlagBits::SparseTilesUnmapped));
+    CHECK(image.cpu_addr == backing);
+
     image.refuse_next_tile_reset = true;
     Access::PrepareRead(cache, id);
     CHECK(image.tile_reset_attempts == 1);

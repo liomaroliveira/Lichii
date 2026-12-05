@@ -270,8 +270,10 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     void RefreshSparseTiles(Image& image);
 
     /// Brings a SparseTilesUnmapped or SparseTilesRemapped image up to date with the tiles mapped
-    /// now (see the flags).
-    void RefreshUnmappedSparseTiles(Image& image, ImageId image_id);
+    /// now (see the flags). Without allow_reset, a SparseTilesUnmapped image is only moved onto
+    /// the memory mapped now and keeps the flag: its reset waits for the GPU, so it is left to
+    /// the image's next use.
+    void RefreshUnmappedSparseTiles(Image& image, ImageId image_id, bool allow_reset);
 
     /// Sets a SparseTilesUnmapped or SparseTilesRemapped flag and queues the image for
     /// RefreshPendingSparseTiles.
