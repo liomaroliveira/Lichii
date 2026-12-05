@@ -81,6 +81,7 @@ class RenderPassCache;
 class RescalingPushConstant;
 class RenderAreaPushConstant;
 class Scheduler;
+struct SeparateArraySet;
 
 /// EDEN_NX2_DRAW_REUSE_PROBE=1: how many draws repeat the previous frame's slowly changing state,
 /// and what preparing them costs (RasterizerVulkan::NoteDrawReuse).
@@ -274,7 +275,7 @@ public:
         std::optional<f32> down_factor{};
         bool is_rescaling{};
         std::optional<bool> bind_pipeline{};
-        VkDescriptorSet separate_set{}; ///< Set 1: the large texture arrays, when any
+        std::shared_ptr<SeparateArraySet> separate_set; ///< Set 1: the large texture arrays
     };
 
     void RecordPreparedBinding(const PreparedBinding& binding);
@@ -523,8 +524,8 @@ private:
     DescriptorPool* separate_pool{};
     std::vector<DescriptorLayoutBuilder::SeparateArray> separate_arrays;
     std::array<bool, NUM_STAGES> stage_separates{};
-    VkDescriptorSet current_separate_set{};
-    VkDescriptorSet delta_separate_set{};
+    std::shared_ptr<SeparateArraySet> current_separate_set;
+    std::weak_ptr<SeparateArraySet> delta_separate_set;
     size_t num_image_elements{};
     std::vector<SampledImage> sampled_images;
     u32 num_textures{};

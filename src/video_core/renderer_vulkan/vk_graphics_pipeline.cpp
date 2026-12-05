@@ -54,6 +54,20 @@
 #endif
 
 namespace Vulkan {
+
+struct SeparateArraySet {
+    VkDescriptorSet handle;
+    size_t pool;
+    std::atomic<u64> tick{};
+
+    void Use(u64 next) noexcept {
+        u64 previous = tick.load(std::memory_order_relaxed);
+        while (previous < next &&
+               !tick.compare_exchange_weak(previous, next, std::memory_order_relaxed)) {
+        }
+    }
+};
+
 namespace {
 
 /// Large texture handle arrays in constant buffers (Kirby Air Riders binds four 1,024-entry tables
@@ -98,40 +112,42 @@ std::atomic<u64> g_handle_array_serial{};
 /// is freed only once the GPU has passed the last tick that bound it.
 class SeparateSetCache {
 public:
-    VkDescriptorSet Get(const Device& device, Scheduler& scheduler, VkDescriptorSetLayout layout,
-                        std::span<const DescriptorLayoutBuilder::SeparateArray> bindings,
-                        const SeparateArrayRefs& refs) {
+    std::shared_ptr<SeparateArraySet> Get(
+        const Device& device, Scheduler& scheduler, VkDescriptorSetLayout layout,
+        std::span<const DescriptorLayoutBuilder::SeparateArray> bindings,
+        const SeparateArrayRefs& refs) {
         if (refs.arrays.size() != bindings.size()) {
             LOG_ERROR(Render_Vulkan, "Set 1 has {} arrays, the draw gave {}", bindings.size(),
                       refs.arrays.size());
-            return VK_NULL_HANDLE;
+            return {};
         }
         u64 hash = reinterpret_cast<u64>(layout) * 0x9E3779B97F4A7C15ULL;
         for (const auto& ref : refs.arrays) {
             hash = (hash ^ ref.serial) * 0x100000001B3ULL;
         }
-        const u64 tick = scheduler.CurrentTick();
-        const auto [it, fresh] = sets.try_emplace(hash);
-        Entry& entry = it->second;
-        if (!fresh && entry.layout == layout && entry.serials.size() == refs.arrays.size() &&
-            std::equal(entry.serials.begin(), entry.serials.end(), refs.arrays.begin(),
-                       [](u64 serial, const auto& ref) { return serial == ref.serial; })) {
-            entry.tick = tick;
-            return entry.set[0];
-        }
-        if (!fresh && !scheduler.IsFree(entry.tick)) {
-            // A different set under the same hash, still in use: keep it, write a new one aside.
-            retired.push_back(std::move(entry));
-        }
-        entry = {};
-        u32 descriptors{};
-        for (const auto& binding : bindings) {
-            descriptors += binding.count;
-        }
-        entry.set = Allocate(device, layout, descriptors);
-        if (entry.set.size() == 0) {
+        if (const auto it = sets.find(hash); it != sets.end()) {
+            Entry& entry = it->second;
+            if (entry.layout == layout && entry.serials.size() == refs.arrays.size() &&
+                std::equal(entry.serials.begin(), entry.serials.end(), refs.arrays.begin(),
+                           [](u64 serial, const auto& ref) { return serial == ref.serial; })) {
+                return entry.set;
+            }
+            retired.push_back(std::move(entry.set));
             sets.erase(it);
-            return VK_NULL_HANDLE;
+        }
+        u32 descriptors{};
+        for (size_t i = 0; i < bindings.size(); ++i) {
+            if (refs.arrays[i].entries->size() != bindings[i].count) {
+                LOG_ERROR(Render_Vulkan, "Set 1 binding {} holds {}, the draw gave {}",
+                          bindings[i].binding, bindings[i].count, refs.arrays[i].entries->size());
+                return {};
+            }
+            descriptors += bindings[i].count;
+        }
+        Collect(scheduler);
+        auto set = Allocate(device, layout, descriptors);
+        if (!set) {
+            return {};
         }
         std::vector<VkDescriptorImageInfo>& infos = scratch;
         infos.clear();
@@ -144,16 +160,10 @@ public:
         boost::container::small_vector<VkWriteDescriptorSet, 8> writes;
         size_t offset{};
         for (size_t i = 0; i < bindings.size(); ++i) {
-            if (refs.arrays[i].entries->size() != bindings[i].count) {
-                LOG_ERROR(Render_Vulkan, "Set 1 binding {} holds {}, the draw gave {}",
-                          bindings[i].binding, bindings[i].count, refs.arrays[i].entries->size());
-                sets.erase(it);
-                return VK_NULL_HANDLE;
-            }
             writes.push_back({
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .pNext = nullptr,
-                .dstSet = entry.set[0],
+                .dstSet = set->handle,
                 .dstBinding = bindings[i].binding,
                 .dstArrayElement = 0,
                 .descriptorCount = bindings[i].count,
@@ -165,16 +175,14 @@ public:
             offset += bindings[i].count;
         }
         device.GetLogical().UpdateDescriptorSets(writes, {});
+        Entry& entry = sets[hash];
+        entry.set = set;
         entry.layout = layout;
-        entry.serials.clear();
         for (const auto& ref : refs.arrays) {
             entry.serials.push_back(ref.serial);
         }
-        entry.tick = tick;
         ++writes_made;
-        const VkDescriptorSet result = entry.set[0];
-        Collect(scheduler);
-        return result;
+        return set;
     }
 
     u64 TakeWrites() noexcept {
@@ -183,62 +191,80 @@ public:
 
 private:
     struct Entry {
-        vk::DescriptorSets set;
+        std::shared_ptr<SeparateArraySet> set;
         VkDescriptorSetLayout layout{};
         boost::container::small_vector<u64, 8> serials;
-        u64 tick{};
     };
 
-    vk::DescriptorSets Allocate(const Device& device, VkDescriptorSetLayout layout,
-                                u32 descriptors) {
-        const VkDescriptorSetAllocateInfo ai{
+    std::shared_ptr<SeparateArraySet> Allocate(const Device& device, VkDescriptorSetLayout layout,
+                                               u32 descriptors) {
+        VkDescriptorSetAllocateInfo ai{
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .pNext = nullptr,
             .descriptorPool = VK_NULL_HANDLE,
             .descriptorSetCount = 1,
             .pSetLayouts = &layout,
         };
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            if (!pools.empty()) {
-                VkDescriptorSetAllocateInfo pool_ai = ai;
-                pool_ai.descriptorPool = *pools.back();
-                vk::DescriptorSets set = pools.back().Allocate(pool_ai);
-                if (!set.IsOutOfPoolMemory()) {
-                    return set;
-                }
+        const auto try_allocate = [&](size_t index) -> std::shared_ptr<SeparateArraySet> {
+            ai.descriptorPool = *pools[index];
+            const auto set = pools[index].Allocate(ai);
+            if (set.IsOutOfPoolMemory()) {
+                return {};
             }
-            constexpr u32 SETS_PER_POOL = 64;
-            const VkDescriptorPoolSize size{
-                .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                .descriptorCount = SETS_PER_POOL * (std::max)(descriptors, 4096U),
-            };
-            pools.push_back(device.GetLogical().CreateDescriptorPool({
-                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                .pNext = nullptr,
-                .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-                .maxSets = SETS_PER_POOL,
-                .poolSizeCount = 1,
-                .pPoolSizes = &size,
-            }));
+            auto result = std::make_shared<SeparateArraySet>();
+            result->handle = set[0];
+            result->pool = index;
+            return result;
+        };
+        for (size_t i = pools.size(); i != 0; --i) {
+            if (auto set = try_allocate(i - 1)) {
+                return set;
+            }
         }
+        constexpr u32 SETS_PER_POOL = 64;
+        const VkDescriptorPoolSize size{
+            .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = SETS_PER_POOL * (std::max)(descriptors, 4096U),
+        };
+        pools.push_back(device.GetLogical().CreateDescriptorPool({
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            .maxSets = SETS_PER_POOL,
+            .poolSizeCount = 1,
+            .pPoolSizes = &size,
+        }));
+        if (auto set = try_allocate(pools.size() - 1)) {
+            return set;
+        }
+        pools.pop_back();
         LOG_ERROR(Render_Vulkan, "Couldn't allocate a set 1 of {} descriptors", descriptors);
         return {};
     }
 
     /// Frees sets the GPU is done with once there are many.
     void Collect(Scheduler& scheduler) {
-        std::erase_if(retired, [&](const Entry& old) { return scheduler.IsFree(old.tick); });
+        const auto free = [&](const std::shared_ptr<SeparateArraySet>& set) {
+            if (set.use_count() != 1 ||
+                !scheduler.IsFree(set->tick.load(std::memory_order_relaxed))) {
+                return false;
+            }
+            pools[set->pool].Free(set->handle);
+            return true;
+        };
+        std::erase_if(retired, free);
         if (sets.size() < 256) {
             return;
         }
         const u64 now = scheduler.CurrentTick();
         std::erase_if(sets, [&](const auto& item) {
-            return item.second.tick + 8 < now && scheduler.IsFree(item.second.tick);
+            return item.second.set->tick.load(std::memory_order_relaxed) + 8 < now &&
+                   free(item.second.set);
         });
     }
 
     std::unordered_map<u64, Entry> sets;
-    std::vector<Entry> retired;
+    std::vector<std::shared_ptr<SeparateArraySet>> retired;
     std::vector<vk::DescriptorPool> pools;
     std::vector<VkDescriptorImageInfo> scratch;
     u64 writes_made{};
@@ -253,8 +279,8 @@ SeparateSetCache& GetSeparateSetCache(DescriptorPool& pool) {
 }
 
 u64 NextSeparateDraw() {
-    static u64 draw{};
-    return ++draw;
+    static std::atomic<u64> draw{};
+    return draw.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 std::atomic<u64> g_handle_array_hits{};
 std::atomic<u64> g_handle_array_misses{};
@@ -1163,7 +1189,7 @@ bool GraphicsPipeline::ConfigureRender(const BackHalf& half,
 }
 
 bool GraphicsPipeline::BindSeparateSet(const SeparateArrayRefs& refs) {
-    current_separate_set = VK_NULL_HANDLE;
+    current_separate_set.reset();
     if (!separate_set_layout) {
         return true;
     }
@@ -1171,7 +1197,7 @@ bool GraphicsPipeline::BindSeparateSet(const SeparateArrayRefs& refs) {
         GetSeparateSetCache(*separate_pool)
             .Get(device, scheduler, separate_set_layout,
                  std::span(separate_arrays.data(), separate_arrays.size()), refs);
-    return current_separate_set != VK_NULL_HANDLE;
+    return current_separate_set != nullptr;
 }
 
 u64 KeptGraphicsStages::Bytes() const noexcept {
@@ -2047,7 +2073,9 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
     // Push the entries kept for delta_views instead of resolving every view and sampler again;
     // with EDEN_NX2_DELTA_DESCRIPTORS_VERIFY resolve them and compare.
     const bool kept_usable = kept_images_valid && kept_scale_epoch == texture_cache.ScaleEpoch();
-    const bool replay_images = kept_usable && !delta_descriptors_verify;
+    current_separate_set = delta_separate_set.lock();
+    const bool replay_images = kept_usable && !delta_descriptors_verify &&
+                               (!separate_set_layout || current_separate_set);
     SeparateArrayRefs delta_separate_refs{.arrays = {}, .draw = NextSeparateDraw()};
     struct Kept {
         std::vector<DescriptorUpdateEntry> entries;
@@ -2093,9 +2121,7 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
                                  static_cast<float>(clip_set ? clip_height : u32{regs.rt[0].height})};
         }
     }
-    if (replay_images) {
-        current_separate_set = delta_separate_set;
-    } else {
+    if (!replay_images) {
         if (!BindSeparateSet(delta_separate_refs)) {
             return false;
         }
@@ -2442,7 +2468,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         .descriptor_buffer_offset = descriptor_buffer_offset,
         .descriptor_buffer_chunk = descriptor_buffer_chunk,
         .is_rescaling = texture_cache.IsRescaling(),
-        .separate_set = current_separate_set,
+        .separate_set = std::move(current_separate_set),
     };
     if (can_defer) {
         deferred->emplace(binding);
@@ -2530,6 +2556,9 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
             last_descriptor_payload.assign(entries, entries + num_descriptor_entries);
         }
     }
+    if (binding.separate_set) {
+        binding.separate_set->Use(scheduler.CurrentTick());
+    }
     scheduler.Record([this, descriptor_data, bind_pipeline, update_descriptors, binding,
                       bind_descriptor_buffer, update_rescaling](vk::CommandBuffer cmdbuf) {
         if (bind_descriptor_buffer) {
@@ -2574,7 +2603,7 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
         const auto bind_separate_set = [&] {
             if (binding.separate_set) {
                 cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 1,
-                                          binding.separate_set, nullptr);
+                                          binding.separate_set->handle, nullptr);
             }
         };
         if (mesh_emulation || num_descriptor_entries == 0) {
