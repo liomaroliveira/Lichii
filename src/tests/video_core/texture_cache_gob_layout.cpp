@@ -192,6 +192,14 @@ struct TestImage : VideoCommon::ImageBase {
         std::ranges::fill(gpu_bytes, 0);
         return true;
     }
+    bool ResetTiles() {
+        ++tile_reset_attempts;
+        if (std::exchange(refuse_next_tile_reset, false)) {
+            return false;
+        }
+        std::ranges::fill(gpu_bytes, 0);
+        return true;
+    }
     bool SparseTilesShareZeroBlock() const {
         return shares_zero_tile;
     }
@@ -215,7 +223,9 @@ struct TestImage : VideoCommon::ImageBase {
     std::vector<u8> gpu_bytes;
     std::shared_ptr<int> lifetime;
     u32 tile_bind_attempts{};
+    u32 tile_reset_attempts{};
     bool refuse_next_tile_bind{};
+    bool refuse_next_tile_reset{};
     bool shares_zero_tile{};
 };
 
@@ -602,6 +612,52 @@ TEST_CASE("A successful sparse reload while preparing a GPU write consumes the p
     CHECK(image.tile_bind_attempts == 3);
     CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{gpu_addr});
     CHECK(image.gpu_bytes.at(0) == 0x33);
+}
+
+TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on its next use",
+          "[video_core][texture_cache][sparse_tile_unmap]") {
+    using VideoCommon::ImageFlagBits;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    constexpr size_t gob_bytes = 512;
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.size = {32, 8, 1};
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, info, gpu_addr, cpu_addr);
+    auto& image = Access::Image(cache, id);
+    image.flags |= ImageFlagBits::SparseTiles | ImageFlagBits::Unbacked;
+    image.flags &= ~ImageFlagBits::CpuModified;
+    image.shares_zero_tile = true;
+    image.gpu_bytes.assign(info.size.width * info.size.height * 4, 0x55);
+    Tegra::Nx2SparseRegionCreated(gpu_addr, image.guest_size_bytes, gob_bytes);
+    SCOPE_EXIT { Tegra::Nx2SparseRegionDestroyed(gpu_addr); };
+    Tegra::Nx2SparseBlockWritten(gpu_addr, 0);
+    f.bytes[0] = 0x11;
+
+    cache.UnmapMemory(cpu_addr + gob_bytes, gob_bytes);
+    REQUIRE(True(image.flags & ImageFlagBits::SparseTilesUnmapped));
+    REQUIRE(True(image.flags & ImageFlagBits::Registered));
+    REQUIRE(Access::Find(cache, info, gpu_addr) == id);
+
+    image.refuse_next_tile_reset = true;
+    Access::PrepareRead(cache, id);
+    CHECK(image.tile_reset_attempts == 1);
+    CHECK(True(image.flags & ImageFlagBits::SparseTilesUnmapped));
+    CHECK(True(image.flags & ImageFlagBits::Registered));
+
+    Access::PrepareRead(cache, id);
+    CHECK(image.tile_reset_attempts == 2);
+    CHECK_FALSE(True(image.flags & ImageFlagBits::SparseTilesUnmapped));
+    CHECK_FALSE(True(image.flags & ImageFlagBits::CpuModified));
+    CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{gpu_addr, gpu_addr});
+    CHECK(image.gpu_bytes.at(0) == 0x11);
+    CHECK(image.gpu_bytes.at(16 * 4) == 0);
+
+    Access::PrepareRead(cache, id);
+    CHECK(image.tile_reset_attempts == 2);
+    CHECK(f.runtime.uploaded.size() == 2);
 }
 
 TEST_CASE("Async texture allocation failure retires without uploading",
