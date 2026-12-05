@@ -1974,7 +1974,13 @@ const std::vector<ImageViewInOut>* TextureCache<P>::KeepImageViewRange(
                         kept.distinct.end());
     kept.frame = frame_tick;
     const u64 sampling_serial = g_sampling_change_serial.load(std::memory_order_relaxed);
-    if (SampledViewsChange(kept.distinct)) {
+    const bool native_gob = gpu_memory->UsesNativeTiling() &&
+                            std::ranges::any_of(kept.distinct, [&](const ImageViewInOut& view) {
+                                const ImageId image_id =
+                                    view.id ? slot_image_views[view.id].image_id : ImageId{};
+                                return image_id && slot_images[image_id].info.maxwell_gob_layout;
+                            });
+    if (native_gob || SampledViewsChange(kept.distinct)) {
         kept.sampling_serial.reset();
     } else {
         kept.sampling_serial = sampling_serial;
