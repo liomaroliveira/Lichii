@@ -640,8 +640,10 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     SCOPE_EXIT { Tegra::Nx2SparseRegionDestroyed(gpu_addr); };
     Tegra::Nx2SparseBlockWritten(gpu_addr, 0);
     DAddr backing = cpu_addr;
+    bool moved = false;
     SECTION("The same device memory stays mapped") {}
     SECTION("The GPU range moves to other device memory") {
+        moved = true;
         backing = cpu_addr + 0x10000;
         f.memory->Map(gpu_addr, backing, 0x10000, Tegra::PTEKind::PITCH, true);
     }
@@ -653,6 +655,10 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     other.flags |= ImageFlagBits::Alias;
 
     cache.UnmapMemory(cpu_addr + gob_bytes, gob_bytes);
+    if (moved) {
+        cache.UnmapGPUMemory(f.memory->GetID(), gpu_addr, 0x10000);
+        REQUIRE(True(image.flags & ImageFlagBits::Remapped));
+    }
     REQUIRE(True(image.flags & ImageFlagBits::SparseTilesUnmapped));
     REQUIRE(True(image.flags & ImageFlagBits::Registered));
 
@@ -670,12 +676,13 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     CHECK(image.gpu_bytes.at(0) == 0x11);
     CHECK(image.gpu_bytes.at(16 * 4) == 0);
     CHECK(image.cpu_addr == backing);
-    CHECK(image.aliased_images.empty());
-    CHECK(image.overlapping_images.empty());
-    CHECK(other.aliased_images.empty());
-    CHECK(other.overlapping_images.empty());
-    CHECK_FALSE(True(image.flags & ImageFlagBits::Alias));
-    CHECK_FALSE(True(other.flags & ImageFlagBits::Alias));
+    // Links found over memory that stayed mapped still hold; those over the old memory go.
+    CHECK(image.aliased_images.size() == (moved ? 0 : 1));
+    CHECK(image.overlapping_images.size() == (moved ? 0 : 1));
+    CHECK(other.aliased_images.size() == (moved ? 0 : 1));
+    CHECK(other.overlapping_images.size() == (moved ? 0 : 1));
+    CHECK(True(image.flags & ImageFlagBits::Alias) == !moved);
+    CHECK(True(other.flags & ImageFlagBits::Alias) == !moved);
 
     Access::PrepareRead(cache, id);
     CHECK(image.tile_reset_attempts == 2);

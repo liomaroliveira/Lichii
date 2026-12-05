@@ -4093,13 +4093,16 @@ void TextureCache<P>::RefreshUnmappedSparseTiles(Image& image, ImageId image_id)
         UnregisterImage(image_id);
         total_used_memory -= (std::min)(total_used_memory, ImageMemoryBytes(image));
         // Its GPU range may map other device memory now: take the address and the mapping's
-        // shape from the mappings now, as JoinImages would, and drop the aliases and overlaps
-        // found over the old memory.
-        DetachAliasesAndOverlaps(image, image_id);
-        image.aliased_images.clear();
-        image.overlapping_images.clear();
-        image.CheckAliasState();
-        image.CheckBadOverlapState();
+        // shape from the mappings now, as JoinImages would. Only a GMMU change (Remapped) moves
+        // it; then the aliases and overlaps found over the old memory go, and the next lookup
+        // that misses it makes a new image, which JoinImages links and this one is dropped for.
+        if (True(image.flags & ImageFlagBits::Remapped)) {
+            DetachAliasesAndOverlaps(image, image_id);
+            image.aliased_images.clear();
+            image.overlapping_images.clear();
+            image.CheckAliasState();
+            image.CheckBadOverlapState();
+        }
         if (const std::optional<DAddr> cpu_addr =
                 ImageCpuAddress(image.gpu_addr, image.guest_size_bytes)) {
             image.cpu_addr = *cpu_addr;
