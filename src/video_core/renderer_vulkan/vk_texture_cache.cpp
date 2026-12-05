@@ -4362,6 +4362,9 @@ bool Image::ResetTiles() {
         if (result != VK_SUCCESS) {
             LOG_ERROR(Render_Vulkan, "Sparse tiled image {:#x}: resetting blocks failed ({})",
                       gpu_addr, static_cast<int>(result));
+            // The blocks keep their memory until a retry frees it, but read zero as a new
+            // image's would.
+            ClearTiles();
             return false;
         }
         fence.Wait();

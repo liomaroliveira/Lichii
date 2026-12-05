@@ -194,11 +194,8 @@ struct TestImage : VideoCommon::ImageBase {
     }
     bool ResetTiles() {
         ++tile_reset_attempts;
-        if (std::exchange(refuse_next_tile_reset, false)) {
-            return false;
-        }
         std::ranges::fill(gpu_bytes, 0);
-        return true;
+        return !std::exchange(refuse_next_tile_reset, false);
     }
     bool SparseTilesShareZeroBlock() const {
         return shares_zero_tile;
@@ -672,6 +669,7 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     CHECK(image.tile_reset_attempts == 1);
     CHECK(True(image.flags & ImageFlagBits::SparseTilesUnmapped));
     CHECK(True(image.flags & ImageFlagBits::Registered));
+    CHECK(image.gpu_bytes.at(16 * 4) == 0);
 
     Access::PrepareRead(cache, id);
     CHECK(image.tile_reset_attempts == 2);
@@ -700,6 +698,39 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     CHECK(True(image.flags & ImageFlagBits::CpuModified));
     Access::PrepareRead(cache, id);
     CHECK(image.gpu_bytes.at(0) == 0x22);
+}
+
+TEST_CASE("Backing a sparse image whole settles its pending tile reset",
+          "[video_core][texture_cache][sparse_tile_unmap]") {
+    using VideoCommon::ImageFlagBits;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    constexpr size_t gob_bytes = 512;
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    info.size = {32, 8, 1};
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, info, gpu_addr, cpu_addr);
+    auto& image = Access::Image(cache, id);
+    image.flags |= ImageFlagBits::SparseTiles | ImageFlagBits::Unbacked;
+    image.flags &= ~ImageFlagBits::CpuModified;
+    image.shares_zero_tile = true;
+    Tegra::Nx2SparseRegionCreated(gpu_addr, image.guest_size_bytes, gob_bytes);
+    SCOPE_EXIT { Tegra::Nx2SparseRegionDestroyed(gpu_addr); };
+    Tegra::Nx2SparseBlockWritten(gpu_addr, 0);
+    f.bytes[0] = 0x11;
+
+    cache.UnmapMemory(cpu_addr + gob_bytes, gob_bytes);
+    image.refuse_next_tile_reset = true;
+    Access::PrepareWrite(cache, id);
+    CHECK(image.tile_reset_attempts == 1);
+    REQUIRE_FALSE(image.shares_zero_tile);
+    CHECK_FALSE(True(image.flags & ImageFlagBits::SparseTilesUnmapped));
+    CHECK(image.gpu_bytes.at(0) == 0x11);
+
+    Access::PrepareRead(cache, id);
+    CHECK(image.tile_reset_attempts == 1);
 }
 
 TEST_CASE("Async texture allocation failure retires without uploading",

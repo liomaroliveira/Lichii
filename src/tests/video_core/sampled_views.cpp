@@ -104,6 +104,16 @@ TEST_CASE("A sampled image with an upload pending changes", "[video_core][textur
     CHECK(cache.Change({{view}}));
 }
 
+TEST_CASE("A sampled sparse image with unmapped tiles to reset changes",
+          "[video_core][texture_cache]") {
+    Cache cache;
+    const ImageId image = cache.AddImage();
+    const ImageViewId view = cache.AddView(image);
+    CHECK_FALSE(cache.Change({{view}}));
+    cache.images[image].flags |= ImageFlagBits::SparseTiles | ImageFlagBits::SparseTilesUnmapped;
+    CHECK(cache.Change({{view}}));
+}
+
 TEST_CASE("A sampled image changes while a newer alias has not been copied in",
           "[video_core][texture_cache]") {
     Cache cache;

@@ -6506,6 +6506,8 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
                 LOG_INFO(HW_GPU, "GPU write into sparse tiled image {:#x}; backing it whole",
                          image.gpu_addr);
                 if (BackSparseTilesWhole(image)) {
+                    // Cleared and reloaded whole: nothing is left for a pending reset to do.
+                    image.flags &= ~ImageFlagBits::SparseTilesUnmapped;
                     image.dirty_ranges.clear();
                     RefreshSparseTiles(image);
                 } else {

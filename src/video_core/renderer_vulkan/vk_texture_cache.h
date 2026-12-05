@@ -651,7 +651,7 @@ public:
 
     /// SparseTiles images sharing a zeroed block: every block with memory of its own goes back to
     /// the zeroed block and the image is cleared, as if it had just been created. False when the
-    /// image has no zeroed block (the caller re-creates it).
+    /// image has no zeroed block or the bind fails; after a failed bind it is cleared all the same.
     bool ResetTiles();
 
     /// Device memory BindLayers has bound to the image's layers (an unbacked image has no other).
