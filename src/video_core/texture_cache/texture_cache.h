@@ -4069,6 +4069,20 @@ void TextureCache<P>::RefreshUnmappedSparseTiles(Image& image, ImageId image_id)
         }
         UnregisterImage(image_id);
         total_used_memory -= (std::min)(total_used_memory, ImageMemoryBytes(image));
+        // Its GPU range may map other device memory now: take the address and the mapping's
+        // shape from the mappings now, as JoinImages would.
+        if (const std::optional<DAddr> cpu_addr =
+                ImageCpuAddress(image.gpu_addr, image.guest_size_bytes)) {
+            image.cpu_addr = *cpu_addr;
+            image.cpu_addr_end = *cpu_addr + image.guest_size_bytes;
+        }
+        image.flags &= ~(ImageFlagBits::NonContiguous | ImageFlagBits::Sparse);
+        if (!gpu_memory->IsContinuousRange(image.gpu_addr, image.guest_size_bytes)) {
+            image.flags |= ImageFlagBits::NonContiguous;
+            if (image.info.is_sparse) {
+                image.flags |= ImageFlagBits::Sparse;
+            }
+        }
         if (!image.ResetTiles()) {
             LOG_WARNING(HW_GPU, "Sparse tiled image {:#x}: could not reset its blocks",
                         image.gpu_addr);

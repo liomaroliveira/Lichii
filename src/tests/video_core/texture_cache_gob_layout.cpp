@@ -634,12 +634,17 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     Tegra::Nx2SparseRegionCreated(gpu_addr, image.guest_size_bytes, gob_bytes);
     SCOPE_EXIT { Tegra::Nx2SparseRegionDestroyed(gpu_addr); };
     Tegra::Nx2SparseBlockWritten(gpu_addr, 0);
-    f.bytes[0] = 0x11;
+    DAddr backing = cpu_addr;
+    SECTION("The same device memory stays mapped") {}
+    SECTION("The GPU range moves to other device memory") {
+        backing = cpu_addr + 0x10000;
+        f.memory->Map(gpu_addr, backing, 0x10000, Tegra::PTEKind::PITCH, true);
+    }
+    f.bytes[backing - cpu_addr] = 0x11;
 
     cache.UnmapMemory(cpu_addr + gob_bytes, gob_bytes);
     REQUIRE(True(image.flags & ImageFlagBits::SparseTilesUnmapped));
     REQUIRE(True(image.flags & ImageFlagBits::Registered));
-    REQUIRE(Access::Find(cache, info, gpu_addr) == id);
 
     image.refuse_next_tile_reset = true;
     Access::PrepareRead(cache, id);
@@ -654,10 +659,18 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{gpu_addr, gpu_addr});
     CHECK(image.gpu_bytes.at(0) == 0x11);
     CHECK(image.gpu_bytes.at(16 * 4) == 0);
+    CHECK(image.cpu_addr == backing);
 
     Access::PrepareRead(cache, id);
     CHECK(image.tile_reset_attempts == 2);
     CHECK(f.runtime.uploaded.size() == 2);
+
+    // A guest write to the backing mapped now reaches the image.
+    f.bytes[backing - cpu_addr] = 0x22;
+    cache.WriteMemory(backing, 1);
+    CHECK(True(image.flags & ImageFlagBits::CpuModified));
+    Access::PrepareRead(cache, id);
+    CHECK(image.gpu_bytes.at(0) == 0x22);
 }
 
 TEST_CASE("Async texture allocation failure retires without uploading",
