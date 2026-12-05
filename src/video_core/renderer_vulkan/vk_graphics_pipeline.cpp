@@ -79,9 +79,9 @@ struct HandleArrayKeyHash {
 };
 struct HandleArrayEntry {
     std::vector<u8> raw;
-    std::vector<u32> view_indices;
     std::vector<VideoCommon::ImageViewInOut> views;
     std::vector<VideoCommon::SamplerId> samplers;
+    TextureCache::SamplerSnapshot sampler_descriptors;
     const void* memory{};
     const void* sampler_table{};
     u64 sampler_changes{};
@@ -1406,7 +1406,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                 entry.sampler_table == texture_cache.GraphicsSamplerTableKey() &&
                 entry.sampler_changes == texture_cache.GraphicsSamplerTableChanges() &&
                 entry.secondary == secondary && entry.via_header_index == via_header_index &&
-                entry.raw.size() == bytes && std::memcmp(entry.raw.data(), data, bytes) == 0) {
+                entry.raw.size() == bytes && std::memcmp(entry.raw.data(), data, bytes) == 0 &&
+                texture_cache.GraphicsSamplersMatch(entry.sampler_descriptors)) {
                 g_handle_array_hits.fetch_add(1, std::memory_order_relaxed);
                 array_keys.push_back({static_cast<u32>(views.size()), entry.serial << 1});
                 views.insert(views.end(), entry.views.begin(), entry.views.end());
@@ -1416,7 +1417,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             g_handle_array_misses.fetch_add(1, std::memory_order_relaxed);
             entry.valid = false;
             entry.raw.assign(data, data + bytes);
-            entry.view_indices.resize(desc.count);
+            static thread_local std::vector<u32> sampler_indices;
+            sampler_indices.resize(desc.count);
             entry.samplers.resize(desc.count);
             for (u32 index = 0; index < desc.count; ++index) {
                 u32 word;
@@ -1427,10 +1429,12 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                                           (secondary << desc.secondary_shift_left)
                                     : word;
                 const auto handle{TexturePair(raw, via_header_index)};
-                entry.view_indices[index] = handle.first;
+                sampler_indices[index] = handle.second;
                 entry.samplers[index] = texture_cache.GetSamplerId(handle.second, false);
                 views.push_back({handle.first});
             }
+            texture_cache.CaptureGraphicsSamplers(sampler_indices, entry.samplers,
+                                                  entry.sampler_descriptors);
             entry.views.assign(views.end() - desc.count, views.end());
             entry.serial = g_handle_array_serial.fetch_add(1, std::memory_order_relaxed) + 1;
             array_keys.push_back({static_cast<u32>(views.size() - desc.count), entry.serial << 1});

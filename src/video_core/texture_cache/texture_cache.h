@@ -1913,7 +1913,8 @@ const std::vector<ImageViewInOut>* TextureCache<P>::ReuseImageViewRange(
         kept.image_table != &channel_state->graphics_image_table ||
         kept.image_changes != channel_state->graphics_image_table.changes ||
         kept.memory != gpu_memory || kept.ids.size() != views.size() ||
-        (!keyed && kept.indices != view_range_scratch)) {
+        (!keyed && kept.indices != view_range_scratch) ||
+        !channel_state->graphics_image_table.MatchesSnapshot(*gpu_memory, kept.headers)) {
         return nullptr;
     }
     const u64 sampling_serial = g_sampling_change_serial.load(std::memory_order_relaxed);
@@ -1949,9 +1950,21 @@ const std::vector<ImageViewInOut>* TextureCache<P>::KeepImageViewRange(
         kept.indices = view_range_scratch;
     }
     kept.ids.resize(views.size());
+    view_header_scratch.resize(views.size());
+    const auto& image_table = channel_state->graphics_image_table;
+    const bool byte_offsets = Tegra::Texture::UsesHeaderByteOffsetHandles(
+        gpu_memory->UsesNativeTiling(), Settings::GetCurrentProgramID());
+    bool all_bound = true;
     for (size_t i = 0; i < views.size(); ++i) {
         kept.ids[i] = views[i].id;
+        const u32 index =
+            Tegra::Texture::TextureHeaderIndex(views[i].index, image_table.current_limit,
+                                               byte_offsets);
+        view_header_scratch[i] = index;
+        all_bound &= !image_table.ContainsIndex(index) || image_table.bound_ids[index] == views[i].id;
     }
+    image_table.CaptureSnapshot(view_header_scratch, kept.headers);
+    kept.headers.valid &= all_bound;
     kept.distinct.assign(views.begin(), views.end());
     std::ranges::sort(kept.distinct, {}, [](const ImageViewInOut& view) { return view.id.index; });
     kept.distinct.erase(std::unique(kept.distinct.begin(), kept.distinct.end(),
