@@ -59,6 +59,7 @@ struct SeparateArraySet {
     VkDescriptorSet handle;
     size_t pool;
     std::atomic<u64> tick{};
+    std::vector<VkDescriptorImageInfo> images;
 
     void Use(u64 next) noexcept {
         u64 previous = tick.load(std::memory_order_relaxed);
@@ -149,38 +150,38 @@ public:
         if (!set) {
             return {};
         }
-        std::vector<VkDescriptorImageInfo>& infos = scratch;
-        infos.clear();
-        infos.reserve(descriptors);
+        set->images.reserve(descriptors);
         for (const auto& ref : refs.arrays) {
             for (const DescriptorUpdateEntry& element : *ref.entries) {
-                infos.push_back(element.image);
+                set->images.push_back(element.image);
             }
         }
-        boost::container::small_vector<VkWriteDescriptorSet, 8> writes;
-        size_t offset{};
-        for (size_t i = 0; i < bindings.size(); ++i) {
-            writes.push_back({
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .pNext = nullptr,
-                .dstSet = set->handle,
-                .dstBinding = bindings[i].binding,
-                .dstArrayElement = 0,
-                .descriptorCount = bindings[i].count,
-                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                .pImageInfo = infos.data() + offset,
-                .pBufferInfo = nullptr,
-                .pTexelBufferView = nullptr,
-            });
-            offset += bindings[i].count;
-        }
-        device.GetLogical().UpdateDescriptorSets(writes, {});
+        Write(device, set->handle, bindings, set->images);
         Entry& entry = sets[hash];
         entry.set = set;
         entry.layout = layout;
         for (const auto& ref : refs.arrays) {
             entry.serials.push_back(ref.serial);
         }
+        ++writes_made;
+        return set;
+    }
+
+    std::shared_ptr<SeparateArraySet> WithFeedback(
+        const Device& device, Scheduler& scheduler, VkDescriptorSetLayout layout,
+        std::span<const DescriptorLayoutBuilder::SeparateArray> bindings,
+        const SeparateArraySet& base, std::span<const std::pair<size_t, VkImageView>> feedback) {
+        Collect(scheduler);
+        auto set = Allocate(device, layout, static_cast<u32>(base.images.size()));
+        if (!set) {
+            return {};
+        }
+        scratch = base.images;
+        for (const auto& [index, view] : feedback) {
+            scratch[index].imageView = view;
+        }
+        Write(device, set->handle, bindings, scratch);
+        retired.push_back(set);
         ++writes_made;
         return set;
     }
@@ -195,6 +196,29 @@ private:
         VkDescriptorSetLayout layout{};
         boost::container::small_vector<u64, 8> serials;
     };
+
+    static void Write(const Device& device, VkDescriptorSet set,
+                      std::span<const DescriptorLayoutBuilder::SeparateArray> bindings,
+                      std::span<const VkDescriptorImageInfo> infos) {
+        boost::container::small_vector<VkWriteDescriptorSet, 8> writes;
+        size_t offset{};
+        for (size_t i = 0; i < bindings.size(); ++i) {
+            writes.push_back({
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .pNext = nullptr,
+                .dstSet = set,
+                .dstBinding = bindings[i].binding,
+                .dstArrayElement = 0,
+                .descriptorCount = bindings[i].count,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = infos.data() + offset,
+                .pBufferInfo = nullptr,
+                .pTexelBufferView = nullptr,
+            });
+            offset += bindings[i].count;
+        }
+        device.GetLogical().UpdateDescriptorSets(writes, {});
+    }
 
     std::shared_ptr<SeparateArraySet> Allocate(const Device& device, VkDescriptorSetLayout layout,
                                                u32 descriptors) {
@@ -1175,7 +1199,9 @@ bool GraphicsPipeline::ConfigureRender(const BackHalf& half,
         texture_cache.UpdateRenderTargets(false);
         const std::span<const VideoCommon::ImageViewInOut> view_span{views.data(), views.size()};
         texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
-        CheckColorFeedbackLoop(view_span, stages_present, fragment_entry);
+        if (!CheckColorFeedbackLoop(view_span, view_span, stages_present, fragment_entry)) {
+            return false;
+        }
         if (scheduler.HasFragmentBarrier() &&
             (scheduler.RenderPassHasStores() || texture_cache.SamplesRenderTarget(view_span))) {
             scheduler.RequestOutsideRenderPassOperationContext();
@@ -1967,7 +1993,10 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             sampled_span = {sampled_views.data(), sampled_views.size()};
         }
         texture_cache.CheckFeedbackLoop(sampled_span, bound_view_serial);
-        CheckColorFeedbackLoop(view_span, Spec::enabled_stages, fragment_entry);
+        if (!CheckColorFeedbackLoop(view_span, sampled_span, Spec::enabled_stages,
+                                    fragment_entry)) {
+            return false;
+        }
         if (scheduler.HasFragmentBarrier() &&
             (scheduler.RenderPassHasStores() || texture_cache.SamplesRenderTarget(sampled_span))) {
             scheduler.RequestOutsideRenderPassOperationContext();
@@ -2164,7 +2193,9 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
         texture_cache.UpdateRenderTargets(false);
         const std::span<const VideoCommon::ImageViewInOut> view_span{delta_views};
         texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
-        CheckColorFeedbackLoop(view_span, configured_stages, fragment_entry);
+        if (!CheckColorFeedbackLoop(view_span, view_span, configured_stages, fragment_entry)) {
+            return false;
+        }
         if (scheduler.HasFragmentBarrier() &&
             (scheduler.RenderPassHasStores() || texture_cache.SamplesRenderTarget(view_span))) {
             scheduler.RequestOutsideRenderPassOperationContext();
@@ -2194,13 +2225,38 @@ void GraphicsPipeline::KeepImageDescriptors(size_t stage, size_t first_entry) {
                               entries + end_entry);
 }
 
-void GraphicsPipeline::CheckColorFeedbackLoop(std::span<const VideoCommon::ImageViewInOut> views,
-                                              const std::array<bool, NUM_STAGES>& stages,
-                                              size_t fragment_entry) {
+bool GraphicsPipeline::CheckColorFeedbackLoop(
+    std::span<const VideoCommon::ImageViewInOut> views,
+    std::span<const VideoCommon::ImageViewInOut> sampled_views,
+    const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry) {
     if (!stages[4] || mesh_emulation || writes_images) {
-        return;
+        return true;
     }
+    constexpr auto format = VideoCore::Surface::PixelFormat::A2B10G10R10_UNORM;
+    boost::container::small_vector<const ImageView*, 8> attachments;
+    for (const auto id : texture_cache.GetRenderTargets().color_buffer_ids) {
+        if (id) {
+            const auto& attachment = texture_cache.GetImageView(id);
+            if (attachment.format == format && attachment.Samples() == VK_SAMPLE_COUNT_1_BIT) {
+                attachments.push_back(&attachment);
+            }
+        }
+    }
+    if (attachments.empty()) {
+        return true;
+    }
+    const auto matches = [](const ImageView& sampled, const ImageView& attachment) {
+        return sampled.format == format && sampled.ImageHandle() == attachment.ImageHandle() &&
+               sampled.range == attachment.range;
+    };
+    const bool check_arrays = stage_separates[4] &&
+        std::ranges::any_of(sampled_views, [&](const auto& view) {
+            return view.id && std::ranges::any_of(attachments, [&](const ImageView* attachment) {
+                return matches(texture_cache.GetImageView(view.id), *attachment);
+            });
+        });
     size_t view_index{};
+    size_t separate_entry{};
     for (size_t stage = 0; stage < 4; ++stage) {
         if (!stages[stage]) {
             continue;
@@ -2210,44 +2266,74 @@ void GraphicsPipeline::CheckColorFeedbackLoop(std::span<const VideoCommon::Image
                       Shader::NumDescriptors(info.image_buffer_descriptors) +
                       Shader::NumDescriptors(info.texture_descriptors) +
                       Shader::NumDescriptors(info.image_descriptors);
+        if (check_arrays && stage_separates[stage]) {
+            for (const auto& desc : info.texture_descriptors) {
+                if (Shader::IsSeparateTextureArray(desc)) {
+                    separate_entry += desc.count;
+                }
+            }
+        }
     }
     const auto& info = stage_infos[4];
     view_index += Shader::NumDescriptors(info.texture_buffer_descriptors) +
                   Shader::NumDescriptors(info.image_buffer_descriptors);
+    boost::container::small_vector<std::pair<size_t, VkImageView>, 4> feedback;
+    using Snapshot = std::pair<VideoCommon::ImageViewId, VkImageView>;
+    boost::container::small_vector<Snapshot, 4> snapshots;
     for (const auto& desc : info.texture_descriptors) {
-        if (stage_separates[4] && separate_set_layout && Shader::IsSeparateTextureArray(desc)) {
-            // In set 1, not among the draw's queued entries.
+        const bool separate = stage_separates[4] && Shader::IsSeparateTextureArray(desc);
+        size_t& entry = separate ? separate_entry : fragment_entry;
+        if ((separate && !check_arrays) || desc.type != Shader::TextureType::Color2D ||
+            desc.is_depth) {
             view_index += desc.count;
+            entry += desc.count;
             continue;
         }
-        for (u32 element = 0; element < desc.count; ++element, ++view_index, ++fragment_entry) {
-            if (desc.type != Shader::TextureType::Color2D || desc.is_depth ||
-                !views[view_index].id) {
+        for (u32 element = 0; element < desc.count; ++element, ++view_index, ++entry) {
+            const auto id = views[view_index].id;
+            if (!id) {
                 continue;
             }
-            const ImageView& sampled = texture_cache.GetImageView(views[view_index].id);
-            if (sampled.format != VideoCore::Surface::PixelFormat::A2B10G10R10_UNORM) {
+            const ImageView& sampled = texture_cache.GetImageView(id);
+            if (sampled.format != format) {
                 continue;
             }
             // Do not replace a null/fallback descriptor with a real image.
-            if (guest_descriptor_queue.UpdateData()[fragment_entry].image.imageView !=
-                sampled.Handle(desc.type)) {
+            const VkImageView original = separate ? current_separate_set->images[entry].imageView
+                : guest_descriptor_queue.UpdateData()[entry].image.imageView;
+            if (original != sampled.Handle(desc.type)) {
                 continue;
             }
-            for (const auto attachment_id : texture_cache.GetRenderTargets().color_buffer_ids) {
-                if (!attachment_id) {
-                    continue;
+            VkImageView snapshot{};
+            const auto found = std::ranges::find(snapshots, id, &Snapshot::first);
+            if (found != snapshots.end()) {
+                snapshot = found->second;
+            } else {
+                for (const auto* attachment : attachments) {
+                    if (matches(sampled, *attachment) &&
+                        (snapshot = texture_cache.GetRuntime().ResolveColorFeedback(sampled,
+                                                                                    *attachment))) {
+                        snapshots.emplace_back(id, snapshot);
+                        break;
+                    }
                 }
-                const ImageView& attachment = texture_cache.GetImageView(attachment_id);
-                if (const VkImageView snapshot =
-                        texture_cache.GetRuntime().ResolveColorFeedback(sampled, attachment)) {
-                    // Kept delta entries remain original; only this draw receives the snapshot.
-                    guest_descriptor_queue.ReplaceSampledImage(fragment_entry, snapshot);
-                    break;
+            }
+            if (snapshot) {
+                if (separate) {
+                    feedback.emplace_back(entry, snapshot);
+                } else {
+                    guest_descriptor_queue.ReplaceSampledImage(entry, snapshot);
                 }
             }
         }
     }
+    if (!feedback.empty()) {
+        current_separate_set = GetSeparateSetCache(*separate_pool)
+                                   .WithFeedback(device, scheduler, separate_set_layout,
+                                                 separate_arrays, *current_separate_set, feedback);
+        return current_separate_set != nullptr;
+    }
+    return true;
 }
 
 /// Writes the descriptors the stages queued and the push constants, then records the draw's state
