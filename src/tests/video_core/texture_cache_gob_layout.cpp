@@ -777,13 +777,25 @@ TEST_CASE("A GMMU unmap resets a kept sparse image's tiles on its next use",
     image.shares_zero_tile = true;
     image.gpu_bytes.assign(info.size.width * info.size.height * 4, 0x55);
 
+    bool unmapped = true;
     f.memory->Unmap(gpu_addr, 0x10000);
+    SECTION("Unmapped") {}
+    SECTION("Reserved again, as a sparse range keeps its unmapped tiles") {
+        f.memory->MapSparse(gpu_addr, 0x10000, false);
+    }
+    SECTION("Mapped again with small pages") {
+        unmapped = false;
+        f.memory->Map(gpu_addr, cpu_addr, 0x10000, Tegra::PTEKind::PITCH, false);
+    }
     cache.UnmapGPUMemory(f.memory->GetID(), gpu_addr, 0x10000);
-    CHECK(True(image.flags & ImageFlagBits::SparseTilesUnmapped));
+    CHECK(True(image.flags & ImageFlagBits::SparseTilesUnmapped) == unmapped);
+    CHECK(True(image.flags & ImageFlagBits::SparseTilesRemapped) == !unmapped);
     CHECK_FALSE(True(image.flags & ImageFlagBits::Remapped));
     Access::PrepareRead(cache, id);
-    CHECK(image.tile_reset_attempts == 1);
-    CHECK(image.gpu_bytes.at(0) == 0);
+    CHECK(image.tile_reset_attempts == (unmapped ? 1 : 0));
+    if (unmapped) {
+        CHECK(image.gpu_bytes.at(0) == 0);
+    }
 }
 
 TEST_CASE("Another address space drops a kept sparse image's pending refresh",
