@@ -272,6 +272,9 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// Brings a SparseTilesUnmapped image up to date with the tiles mapped now (see the flag).
     void RefreshUnmappedSparseTiles(Image& image, ImageId image_id);
 
+    /// Removes the image from the alias and overlap lists of every image in its own lists.
+    void DetachAliasesAndOverlaps(ImageBase& image, ImageId image_id);
+
     /// Image::BindTiles, counting what it binds in total_used_memory.
     bool BindSparseTiles(Image& image, std::span<const LevelRect> rects);
 

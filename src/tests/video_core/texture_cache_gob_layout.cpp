@@ -626,6 +626,11 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     info.size = {32, 8, 1};
     f.runtime.allow_cpu_uploads = true;
     const auto id = Access::Insert(cache, info, gpu_addr, cpu_addr);
+    auto other_info = MakeInfo();
+    other_info.size = {16, 8, 1};
+    const auto other_id = Access::Insert(cache, other_info, gpu_addr + 0x8000, cpu_addr + 0x8000);
+    auto& other = Access::Image(cache, other_id);
+    other.flags &= ~ImageFlagBits::CpuModified;
     auto& image = Access::Image(cache, id);
     image.flags |= ImageFlagBits::SparseTiles | ImageFlagBits::Unbacked;
     image.flags &= ~ImageFlagBits::CpuModified;
@@ -641,6 +646,11 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
         f.memory->Map(gpu_addr, backing, 0x10000, Tegra::PTEKind::PITCH, true);
     }
     f.bytes[backing - cpu_addr] = 0x11;
+    Access::LinkOverlap(cache, id, other_id);
+    image.aliased_images.push_back({.copies = {}, .id = other_id});
+    other.aliased_images.push_back({.copies = {}, .id = id});
+    image.flags |= ImageFlagBits::Alias;
+    other.flags |= ImageFlagBits::Alias;
 
     cache.UnmapMemory(cpu_addr + gob_bytes, gob_bytes);
     REQUIRE(True(image.flags & ImageFlagBits::SparseTilesUnmapped));
@@ -660,6 +670,12 @@ TEST_CASE("Unmapping a tile of a zero-block sparse image resets it in place on i
     CHECK(image.gpu_bytes.at(0) == 0x11);
     CHECK(image.gpu_bytes.at(16 * 4) == 0);
     CHECK(image.cpu_addr == backing);
+    CHECK(image.aliased_images.empty());
+    CHECK(image.overlapping_images.empty());
+    CHECK(other.aliased_images.empty());
+    CHECK(other.overlapping_images.empty());
+    CHECK_FALSE(True(image.flags & ImageFlagBits::Alias));
+    CHECK_FALSE(True(other.flags & ImageFlagBits::Alias));
 
     Access::PrepareRead(cache, id);
     CHECK(image.tile_reset_attempts == 2);
