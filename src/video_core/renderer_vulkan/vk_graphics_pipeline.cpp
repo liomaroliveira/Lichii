@@ -276,7 +276,14 @@ private:
             pools[set->pool].Free(set->handle);
             return true;
         };
-        std::erase_if(retired, free);
+        for (size_t i = 0; i < retired.size();) {
+            if (free(retired[i])) {
+                std::swap(retired[i], retired.back());
+                retired.pop_back();
+            } else {
+                ++i;
+            }
+        }
         if (sets.size() < 256) {
             return;
         }
@@ -1190,20 +1197,22 @@ bool GraphicsPipeline::ConfigureRender(const BackHalf& half,
                 static_cast<float>(clip_set ? clip_height : u32{regs.rt[0].height})};
         }
     }
+    buffer_cache.runtime.Arena().PlayCollected(half.commands, half.stamp);
     if (!BindSeparateSet(render_separate_refs)) {
         return false;
     }
-    buffer_cache.runtime.Arena().PlayCollected(half.commands, half.stamp);
     {
         Profile::Scope scope{Profile::Zone::RenderTargets};
         texture_cache.UpdateRenderTargets(false);
         const std::span<const VideoCommon::ImageViewInOut> view_span{views.data(), views.size()};
         texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
-        if (!CheckColorFeedbackLoop(view_span, view_span, stages_present, fragment_entry)) {
+        const bool views_retired = bound_view_serial != texture_cache.ImageViewRemovalSerial();
+        if (!CheckColorFeedbackLoop(view_span, stages_present, fragment_entry, views_retired)) {
             return false;
         }
         if (scheduler.HasFragmentBarrier() &&
-            (scheduler.RenderPassHasStores() || texture_cache.SamplesRenderTarget(view_span))) {
+            (scheduler.RenderPassHasStores() || views_retired ||
+             texture_cache.SamplesRenderTarget(view_span))) {
             scheduler.RequestOutsideRenderPassOperationContext();
         }
     }
@@ -1416,6 +1425,10 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                 return false;
             }
             const u64 bytes = u64{desc.count} << desc.size_shift;
+            const GPUVAddr base = cbufs[desc.cbuf_index].address + desc.cbuf_offset;
+            if (gpu_memory->OverlapsSyncpointShim(base, bytes)) {
+                return false;
+            }
             if (!desc.has_secondary) {
                 // HandleIsStoragePointer: an element that is a storage buffer's pointer word.
                 const u64 first = desc.cbuf_offset;
@@ -1431,7 +1444,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                 cache;
             static thread_local std::vector<u8> scratch;
             const HandleArrayKey array_key{
-                .base = cbufs[desc.cbuf_index].address + desc.cbuf_offset,
+                .base = base,
                 .count = desc.count,
                 .size_shift = desc.size_shift,
                 .shift_left = desc.has_secondary ? desc.shift_left : 0,
@@ -1621,11 +1634,15 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     boost::container::small_vector<std::pair<u32, u32>, 8> array_ranges;
     boost::container::small_vector<bool, 8> range_in_set1;
     boost::container::small_vector<u64, 8> range_fill;
+    size_t fragment_range_start{};
     if (resolve_in_full && !use_memo) {
         u32 offset{};
         for (size_t stage = 0; stage < Spec::enabled_stages.size(); ++stage) {
             if (!Spec::enabled_stages[stage]) {
                 continue;
+            }
+            if (stage == 4) {
+                fragment_range_start = array_ranges.size();
             }
             const Shader::Info& stage_info{stage_infos[stage]};
             offset += Shader::NumDescriptors(stage_info.texture_buffer_descriptors);
@@ -1955,15 +1972,14 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     if constexpr (Spec::enabled_stages[4]) {
         prepare_stage(4);
     }
+    if (!BindSeparateSet(separate_refs)) {
+        kept_images_valid = false;
+        return false;
+    }
     if (captured_delta) {
         kept_rescaling = rescaling.Data();
         kept_scale_epoch = texture_cache.ScaleEpoch();
         kept_images_valid = true;
-    }
-    if (!BindSeparateSet(separate_refs)) {
-        return false;
-    }
-    if (captured_delta) {
         delta_separate_set = current_separate_set;
     }
     if (buffer_cache.any_buffer_uploaded) {
@@ -1993,12 +2009,17 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             sampled_span = {sampled_views.data(), sampled_views.size()};
         }
         texture_cache.CheckFeedbackLoop(sampled_span, bound_view_serial);
-        if (!CheckColorFeedbackLoop(view_span, sampled_span, Spec::enabled_stages,
-                                    fragment_entry)) {
+        const bool views_retired = bound_view_serial != texture_cache.ImageViewRemovalSerial();
+        const auto fragment_arrays = std::span(range_distinct.data(), range_distinct.size())
+                                         .subspan((std::min)(fragment_range_start,
+                                                             range_distinct.size()));
+        if (!CheckColorFeedbackLoop(view_span, Spec::enabled_stages, fragment_entry, views_retired,
+                                    fragment_arrays)) {
             return false;
         }
         if (scheduler.HasFragmentBarrier() &&
-            (scheduler.RenderPassHasStores() || texture_cache.SamplesRenderTarget(sampled_span))) {
+            (scheduler.RenderPassHasStores() || views_retired ||
+             texture_cache.SamplesRenderTarget(sampled_span))) {
             scheduler.RequestOutsideRenderPassOperationContext();
         }
     }
@@ -2111,12 +2132,15 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
         std::vector<DescriptorUpdateEntry> entries;
         std::array<std::pair<u32, u32>, NUM_STAGES> ranges;
         std::array<u32, Shader::Backend::SPIRV::NUM_TEXTURE_AND_IMAGE_SCALING_WORDS> rescaling;
+        std::shared_ptr<SeparateArraySet> separate;
     };
     std::optional<Kept> verify_kept;
     if (!replay_images) {
-        if (kept_usable) {
-            verify_kept.emplace(std::move(kept_image_entries), kept_image_ranges, kept_rescaling);
+        if (kept_usable && delta_descriptors_verify) {
+            verify_kept.emplace(std::move(kept_image_entries), kept_image_ranges, kept_rescaling,
+                                current_separate_set);
         }
+        kept_images_valid = false;
         kept_image_entries.clear();
     }
     for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
@@ -2167,15 +2191,21 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
         ++delta_descriptor_stats.pushed;
         if (verify_kept) {
             ++delta_descriptor_stats.verified;
-            const auto same_image = [](const DescriptorUpdateEntry& lhs,
-                                       const DescriptorUpdateEntry& rhs) {
-                return lhs.image.sampler == rhs.image.sampler &&
-                       lhs.image.imageView == rhs.image.imageView &&
-                       lhs.image.imageLayout == rhs.image.imageLayout;
+            const auto same_image = [](const VkDescriptorImageInfo& lhs,
+                                       const VkDescriptorImageInfo& rhs) {
+                return lhs.sampler == rhs.sampler && lhs.imageView == rhs.imageView &&
+                       lhs.imageLayout == rhs.imageLayout;
             };
+            const bool separate_matches =
+                !verify_kept->separate ||
+                (current_separate_set &&
+                 std::ranges::equal(verify_kept->separate->images, current_separate_set->images,
+                                    same_image));
             if ((verify_kept->ranges != kept_image_ranges ||
-                 verify_kept->rescaling != kept_rescaling ||
-                 !std::ranges::equal(verify_kept->entries, kept_image_entries, same_image)) &&
+                 verify_kept->rescaling != kept_rescaling || !separate_matches ||
+                 !std::ranges::equal(verify_kept->entries, kept_image_entries, same_image,
+                                     &DescriptorUpdateEntry::image,
+                                     &DescriptorUpdateEntry::image)) &&
                 delta_descriptor_stats.mismatches++ < 16) {
                 LOG_ERROR(Render_Vulkan,
                           "Delta descriptors verify: pipeline {:016x} resolved other image "
@@ -2194,11 +2224,13 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
         texture_cache.UpdateRenderTargets(false);
         const std::span<const VideoCommon::ImageViewInOut> view_span{delta_views};
         texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
-        if (!CheckColorFeedbackLoop(view_span, view_span, configured_stages, fragment_entry)) {
+        const bool views_retired = bound_view_serial != texture_cache.ImageViewRemovalSerial();
+        if (!CheckColorFeedbackLoop(view_span, configured_stages, fragment_entry, views_retired)) {
             return false;
         }
         if (scheduler.HasFragmentBarrier() &&
-            (scheduler.RenderPassHasStores() || texture_cache.SamplesRenderTarget(view_span))) {
+            (scheduler.RenderPassHasStores() || views_retired ||
+             texture_cache.SamplesRenderTarget(view_span))) {
             scheduler.RequestOutsideRenderPassOperationContext();
         }
     }
@@ -2228,8 +2260,8 @@ void GraphicsPipeline::KeepImageDescriptors(size_t stage, size_t first_entry) {
 
 bool GraphicsPipeline::CheckColorFeedbackLoop(
     std::span<const VideoCommon::ImageViewInOut> views,
-    std::span<const VideoCommon::ImageViewInOut> sampled_views,
-    const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry) {
+    const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry, bool views_retired,
+    std::span<const std::vector<VideoCommon::ImageViewInOut>* const> fragment_arrays) {
     if (!stages[4] || mesh_emulation || writes_images) {
         return true;
     }
@@ -2250,12 +2282,11 @@ bool GraphicsPipeline::CheckColorFeedbackLoop(
         return sampled.format == format && sampled.ImageHandle() == attachment.ImageHandle() &&
                sampled.range == attachment.range;
     };
-    const bool check_arrays = stage_separates[4] &&
-        std::ranges::any_of(sampled_views, [&](const auto& view) {
-            return view.id && std::ranges::any_of(attachments, [&](const ImageView* attachment) {
-                return matches(texture_cache.GetImageView(view.id), *attachment);
-            });
+    const auto samples_attachment = [&](const auto& view) {
+        return view.id && std::ranges::any_of(attachments, [&](const ImageView* attachment) {
+            return matches(texture_cache.GetImageView(view.id), *attachment);
         });
+    };
     size_t view_index{};
     size_t separate_entry{};
     for (size_t stage = 0; stage < 4; ++stage) {
@@ -2267,7 +2298,7 @@ bool GraphicsPipeline::CheckColorFeedbackLoop(
                       Shader::NumDescriptors(info.image_buffer_descriptors) +
                       Shader::NumDescriptors(info.texture_descriptors) +
                       Shader::NumDescriptors(info.image_descriptors);
-        if (check_arrays && stage_separates[stage]) {
+        if (stage_separates[4] && stage_separates[stage]) {
             for (const auto& desc : info.texture_descriptors) {
                 if (Shader::IsSeparateTextureArray(desc)) {
                     separate_entry += desc.count;
@@ -2281,11 +2312,17 @@ bool GraphicsPipeline::CheckColorFeedbackLoop(
     boost::container::small_vector<std::pair<size_t, VkImageView>, 4> feedback;
     using Snapshot = std::pair<VideoCommon::ImageViewId, VkImageView>;
     boost::container::small_vector<Snapshot, 4> snapshots;
+    size_t array_index{};
     for (const auto& desc : info.texture_descriptors) {
         const bool separate = stage_separates[4] && Shader::IsSeparateTextureArray(desc);
         size_t& entry = separate ? separate_entry : fragment_entry;
-        if ((separate && !check_arrays) || desc.type != Shader::TextureType::Color2D ||
-            desc.is_depth) {
+        const auto* distinct =
+            desc.count >= HANDLE_ARRAY_MIN_COUNT && array_index < fragment_arrays.size()
+                ? fragment_arrays[array_index++]
+                : nullptr;
+        if (desc.type != Shader::TextureType::Color2D || desc.is_depth ||
+            (separate && distinct && !views_retired &&
+             std::ranges::none_of(*distinct, samples_attachment))) {
             view_index += desc.count;
             entry += desc.count;
             continue;
@@ -2295,14 +2332,16 @@ bool GraphicsPipeline::CheckColorFeedbackLoop(
             if (!id) {
                 continue;
             }
-            const ImageView& sampled = texture_cache.GetImageView(id);
-            if (sampled.format != format) {
+            const ImageView* const sampled = views_retired
+                ? texture_cache.GetImageViewIfCurrent(id, texture_cache.ImageViewGeneration(id))
+                : &texture_cache.GetImageView(id);
+            if (!sampled || sampled->format != format) {
                 continue;
             }
             // Do not replace a null/fallback descriptor with a real image.
             const VkImageView original = separate ? current_separate_set->images[entry].imageView
                 : guest_descriptor_queue.UpdateData()[entry].image.imageView;
-            if (original != sampled.Handle(desc.type)) {
+            if (original != sampled->Handle(desc.type)) {
                 continue;
             }
             VkImageView snapshot{};
@@ -2311,8 +2350,8 @@ bool GraphicsPipeline::CheckColorFeedbackLoop(
                 snapshot = found->second;
             } else {
                 for (const auto* attachment : attachments) {
-                    if (matches(sampled, *attachment) &&
-                        (snapshot = texture_cache.GetRuntime().ResolveColorFeedback(sampled,
+                    if (matches(*sampled, *attachment) &&
+                        (snapshot = texture_cache.GetRuntime().ResolveColorFeedback(*sampled,
                                                                                     *attachment))) {
                         snapshots.emplace_back(id, snapshot);
                         break;

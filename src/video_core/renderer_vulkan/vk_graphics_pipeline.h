@@ -473,8 +473,10 @@ private:
     void KeepImageDescriptors(size_t stage, size_t first_entry);
 
     bool CheckColorFeedbackLoop(std::span<const VideoCommon::ImageViewInOut> views,
-                                std::span<const VideoCommon::ImageViewInOut> sampled_views,
-                                const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry);
+                                const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry,
+                                bool views_retired,
+                                std::span<const std::vector<VideoCommon::ImageViewInOut>* const>
+                                    fragment_arrays = {});
 
     bool ConfigureDraw(const RescalingPushConstant& rescaling,
                        const RenderAreaPushConstant& render_area,
