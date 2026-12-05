@@ -2956,12 +2956,13 @@ void TextureCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t siz
             // its next use instead.
             if (True(image.flags & ImageFlagBits::SparseTiles) && image.SparseTilesShareZeroBlock()) {
                 // Tiles left unmapped need the reset; tiles only mapped need a reload.
-                // Mapped pages only, big or small; IsFullyMappedRange counts reserved small
-                // pages (a sparse range's unmapped tiles) as mapped.
+                // Mapped pages only, big or small (IsFullyMappedRange counts reserved small
+                // pages, a sparse range's unmapped tiles, as mapped), read from the page table:
+                // this runs inside the GMMU operation, before its run snapshot is rebuilt.
                 Tegra::MemoryManager* const memory = GetFromID(as_id);
                 size_t mapped_bytes = 0;
                 if (memory != nullptr) {
-                    for (const auto& segment : memory->GetSubmappedRange(gpu_addr, size)) {
+                    for (const auto& segment : memory->GetSubmappedRangeUncached(gpu_addr, size)) {
                         mapped_bytes += segment.second;
                     }
                 }
