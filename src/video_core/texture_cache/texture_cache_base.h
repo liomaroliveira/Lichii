@@ -1052,7 +1052,7 @@ private:
         std::vector<ImageViewId> ids;
         std::vector<ImageViewInOut> distinct;
         u64 frame{};
-        u64 sampling_serial{}; ///< g_sampling_change_serial when `distinct` needed no preparing
+        std::optional<u64> sampling_serial; ///< Set only when `distinct` needs no preparing
         u64 fill_serial{};     ///< New whenever `ids` are
         u64 removal_serial{};
         u64 image_changes{};

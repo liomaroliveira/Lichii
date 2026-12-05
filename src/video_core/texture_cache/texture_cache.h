@@ -1907,7 +1907,8 @@ const std::vector<ImageViewInOut>* TextureCache<P>::ReuseImageViewRange(
         return nullptr;
     }
     KeptViewRange& kept = it->second;
-    if (kept.frame != frame_tick || kept.removal_serial != image_view_removal_serial ||
+    if (!kept.sampling_serial || kept.frame != frame_tick ||
+        kept.removal_serial != image_view_removal_serial ||
         kept.epoch != scale_epoch ||
         kept.image_table != &channel_state->graphics_image_table ||
         kept.image_changes != channel_state->graphics_image_table.changes ||
@@ -1959,8 +1960,12 @@ const std::vector<ImageViewInOut>* TextureCache<P>::KeepImageViewRange(
                                     }),
                         kept.distinct.end());
     kept.frame = frame_tick;
-    // FillImageViews just prepared them: none needs preparing until the serial moves.
-    kept.sampling_serial = g_sampling_change_serial.load(std::memory_order_relaxed);
+    const u64 sampling_serial = g_sampling_change_serial.load(std::memory_order_relaxed);
+    if (SampledViewsChange(kept.distinct)) {
+        kept.sampling_serial.reset();
+    } else {
+        kept.sampling_serial = sampling_serial;
+    }
     kept.removal_serial = image_view_removal_serial;
     kept.image_changes = channel_state->graphics_image_table.changes;
     kept.epoch = scale_epoch;
