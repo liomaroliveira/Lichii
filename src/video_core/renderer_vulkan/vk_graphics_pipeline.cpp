@@ -91,6 +91,7 @@ struct HandleArrayEntry {
     bool valid{};
 };
 constexpr u32 HANDLE_ARRAY_MIN_COUNT = 64;
+std::atomic<u64> g_handle_array_serial{};
 
 /// Set 1 of the graphics pipelines (their large texture arrays), by layout and by the serials of
 /// the arrays' kept entries: written once, then bound by every draw with the same arrays. A set
@@ -1431,8 +1432,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                 views.push_back({handle.first});
             }
             entry.views.assign(views.end() - desc.count, views.end());
-            static u64 next_serial{};
-            entry.serial = ++next_serial;
+            entry.serial = g_handle_array_serial.fetch_add(1, std::memory_order_relaxed) + 1;
             array_keys.push_back({static_cast<u32>(views.size() - desc.count), entry.serial << 1});
             samplers.insert(samplers.end(), entry.samplers.begin(), entry.samplers.end());
             entry.memory = gpu_memory;
