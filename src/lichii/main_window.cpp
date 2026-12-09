@@ -7668,7 +7668,7 @@ void MainWindow::RegisterOotMenuCallbacks() {
         on_gui([this] {
             play_time_manager->Stop();
             if (OnShutdownBegin()) {
-                OnShutdownBeginDialog();
+                OnShutdownBeginDialog({});
             } else {
                 OnEmulationStopped();
             }
