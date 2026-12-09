@@ -874,7 +874,7 @@ int OotMenuController::ReadRowValue(const char* id, const PcOptions& opts) const
         switch (Settings::values.frame_gen_type.GetValue()) {
         case Settings::FrameGenType::Lsfg:
             return 1;
-        case Settings::FrameGenType::Fsr3:
+        case Settings::FrameGenType::OpticalFlow:
             return 2;
         case Settings::FrameGenType::NvidiaDlssG:
             return kFrameGenMax == 3 ? 3 : 2; // without Streamline it runs the optical flow
@@ -1091,7 +1091,7 @@ void OotMenuController::WriteRowValue(const char* id, int val, PcOptions& opts, 
         if (val == 1) {
             ApplySettingValue(Settings::values.frame_gen_type, Settings::FrameGenType::Lsfg);
         } else if (val == 2) {
-            ApplySettingValue(Settings::values.frame_gen_type, Settings::FrameGenType::Fsr3);
+            ApplySettingValue(Settings::values.frame_gen_type, Settings::FrameGenType::OpticalFlow);
         } else if (val == 3) {
             ApplySettingValue(Settings::values.frame_gen_type,
                               Settings::FrameGenType::NvidiaDlssG);
