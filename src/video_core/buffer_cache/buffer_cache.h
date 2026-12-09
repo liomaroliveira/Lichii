@@ -636,6 +636,7 @@ void BufferCache<P>::DownloadRangesMemory(std::span<const std::pair<DAddr, u64>>
             auto staging = runtime.DownloadStagingBuffer(total_size_bytes);
             std::ranges::stable_sort(staged, {}, &Download::buffer_id);
             boost::container::small_vector<BufferCopy, 16> buffer_copies;
+            runtime.PreCopyBarrier();
             for (size_t i = 0; i < staged.size();) {
                 const BufferId buffer_id = staged[i].buffer_id;
                 Buffer& buffer = slot_buffers[buffer_id];
@@ -646,8 +647,9 @@ void BufferCache<P>::DownloadRangesMemory(std::span<const std::pair<DAddr, u64>>
                     buffer.MarkUsage(download.copy.src_offset, download.copy.size);
                     buffer_copies.push_back(download.copy);
                 }
-                runtime.CopyBuffer(staging.buffer, buffer, buffer_copies, true);
+                runtime.CopyBuffer(staging.buffer, buffer, buffer_copies, false);
             }
+            runtime.PostDownloadBarrier();
             if constexpr (has_mapped) {
                 runtime.FinishForHostRead();
             } else {
@@ -953,6 +955,7 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
             }
             std::ranges::stable_sort(copies, {}, &Copy::buffer_id);
             boost::container::small_vector<BufferCopy, 16> buffer_copies;
+            runtime.PreCopyBarrier();
             for (size_t i = 0; i < copies.size();) {
                 const BufferId buffer_id = copies[i].buffer_id;
                 Buffer& buffer = slot_buffers[buffer_id];
@@ -962,19 +965,28 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
                 }
                 // Mapped buffers too: the GPU thread's later work may write them before the copy
                 // is read.
-                runtime.CopyBuffer(staging.buffer, buffer, buffer_copies, true);
+                runtime.CopyBuffer(staging.buffer, buffer, buffer_copies, false);
             }
+            runtime.PostDownloadBarrier();
             download.staging = staging;
         }
         if (check && !check_copies.empty()) {
             // The same bytes again, from the same point of the GPU's work: what a synchronous
             // flush would have written.
             check->staging = runtime.DownloadStagingBuffer(check_size, true);
+            runtime.PreCopyBarrier();
+            boost::container::small_vector<BufferCopy, 16> batch;
+            BufferId batch_id{};
             for (Copy& entry : check_copies) {
                 Buffer& buffer = slot_buffers[entry.buffer_id];
                 entry.copy.dst_offset += check->staging.offset;
                 buffer.MarkUsage(entry.copy.src_offset, entry.copy.size);
-                runtime.CopyBuffer(check->staging.buffer, buffer, std::span{&entry.copy, 1}, true);
+                if (!batch.empty() && entry.buffer_id != batch_id) {
+                    runtime.CopyBuffer(check->staging.buffer, slot_buffers[batch_id], batch, false);
+                    batch.clear();
+                }
+                batch_id = entry.buffer_id;
+                batch.push_back(entry.copy);
                 check->copies.push_back(BufferCopy{
                     .src_offset = buffer.CpuAddr() + entry.copy.src_offset,
                     .dst_offset = entry.copy.dst_offset,
@@ -984,6 +996,10 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
                     check->own.Add(buffer.CpuAddr() + entry.copy.src_offset, entry.copy.size);
                 }
             }
+            if (!batch.empty()) {
+                runtime.CopyBuffer(check->staging.buffer, slot_buffers[batch_id], batch, false);
+            }
+            runtime.PostDownloadBarrier();
             if (!check->kept.Empty()) {
                 check->landed_bytes.resize(check_size);
             }

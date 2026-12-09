@@ -20,10 +20,11 @@ template <typename ImageViews>
     return id && id != NULL_IMAGE_VIEW_ID && !image_views[id].IsBuffer();
 }
 
-/// Whether TextureCache::PrepareImage would change a sampled image: upload it from guest memory
-/// or copy a newer alias into it (SynchronizeAliases).
+/// Whether TextureCache::PrepareImage would change a sampled image: upload it from guest memory,
+/// reset its unmapped sparse tiles or copy a newer alias into it (SynchronizeAliases).
 [[nodiscard]] inline bool SamplingChangesImage(const ImageBase& image) noexcept {
-    return True(image.flags & ImageFlagBits::CpuModified) ||
+    return True(image.flags & (ImageFlagBits::CpuModified | ImageFlagBits::SparseTilesUnmapped |
+                               ImageFlagBits::SparseTilesRemapped)) ||
            (!image.aliased_images.empty() && image.newest_alias_tick > image.modification_tick);
 }
 

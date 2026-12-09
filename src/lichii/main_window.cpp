@@ -120,6 +120,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -135,6 +136,7 @@
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QProgressDialog>
+#include <QScopeGuard>
 #include <QScreen>
 #include <QSet>
 #include <QShortcut>
@@ -266,6 +268,8 @@ static void KeepOnScreen(QWidget* window) {
 // Input //
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
+#include "input_common/main.h"
+#include "qt_common/config/qt_config.h"
 #include "input_common/drivers/virtual_amiibo.h"
 
 // Video Core //
@@ -283,6 +287,7 @@ static void KeepOnScreen(QWidget* window) {
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <boost/container/flat_set.hpp>
 
@@ -810,6 +815,38 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     update_input_timer.setInterval(idle_input_update_timeout);
     connect(&update_input_timer, &QTimer::timeout, this, &MainWindow::UpdateInputDrivers);
     update_input_timer.start();
+    // EDEN_NX2_AUTOMAP=1: a controller connected while playing (a stream's virtual pad, a pad switched
+    // from cable to its wireless dongle) takes over player 1 when player 1's own controller is absent.
+    if (const char* automap = std::getenv("EDEN_NX2_AUTOMAP"); automap != nullptr && automap[0] == '1') {
+        nx2_automap_timer.setInterval(2000);
+        connect(&nx2_automap_timer, &QTimer::timeout, this, &MainWindow::Nx2AutoMapController);
+        nx2_automap_timer.start();
+    }
+    // EDEN_NX2_KEYBOARD_LAYER=1: the keyboard (Lichii's default keys) also drives player 1 and
+    // handheld next to the mapped controller, as in PC games: whichever is pressed takes over.
+    if (const char* layer = std::getenv("EDEN_NX2_KEYBOARD_LAYER"); layer != nullptr && layer[0] == '1') {
+        Core::HID::ButtonParams buttons{};
+        Core::HID::StickParams sticks{};
+        for (std::size_t i = 0; i < buttons.size(); ++i) {
+            if (QtConfig::default_buttons[i] != 0) {
+                buttons[i] = Common::ParamPackage{
+                    InputCommon::GenerateKeyboardParam(QtConfig::default_buttons[i])};
+            }
+        }
+        for (std::size_t i = 0; i < sticks.size(); ++i) {
+            const auto& keys = QtConfig::default_analogs[i];
+            sticks[i] = Common::ParamPackage{InputCommon::GenerateAnalogParamFromKeys(
+                keys[0], keys[1], keys[2], keys[3], QtConfig::default_stick_mod[i], 0.5f)};
+        }
+        auto& hid = QtCommon::system->HIDCore();
+        for (const auto id : {Core::HID::NpadIdType::Player1, Core::HID::NpadIdType::Handheld}) {
+            if (auto* controller = hid.GetEmulatedController(id)) {
+                controller->SetNx2KeyboardLayer(buttons, sticks);
+                controller->ReloadInput();
+            }
+        }
+        LOG_INFO(Frontend, "EDEN_NX2_KEYBOARD_LAYER: keyboard and controller both drive player 1");
+    }
 
     if (has_broken_vulkan) {
         UISettings::values.has_broken_vulkan = true;
@@ -1950,6 +1987,24 @@ void MainWindow::InitializeHotkeys() {
 
     connect_shortcut(QStringLiteral("Toggle Framerate Limit"),
                      [this] { speed_limit_action->trigger(); });
+
+    // Frame generation on/off while playing (the status bar button does the same, but it is hidden
+    // in fullscreen): each key turns its type on, or off when that type is already running.
+    const auto toggle_frame_gen = [this](Settings::FrameGenType type) {
+        if (Settings::values.frame_gen.GetValue() &&
+            Settings::values.frame_gen_type.GetValue() == type) {
+            Settings::values.frame_gen.SetValue(false);
+        } else {
+            Settings::values.frame_gen_type.SetValue(type);
+            Settings::values.frame_gen.SetValue(true);
+        }
+        UpdateFrameGenButton();
+    };
+    connect_shortcut(QStringLiteral("Toggle Frame Generation (LSFG)"),
+                     [toggle_frame_gen] { toggle_frame_gen(Settings::FrameGenType::Lsfg); });
+    connect_shortcut(QStringLiteral("Toggle Frame Generation (Optical Flow)"),
+                     [toggle_frame_gen] { toggle_frame_gen(Settings::FrameGenType::OpticalFlow); });
+
     connect_shortcut(QStringLiteral("Toggle Turbo Speed"), [this] { turbo_action->trigger(); });
     connect_shortcut(QStringLiteral("Toggle Slow Speed"), [this] { slow_action->trigger(); });
 
@@ -7539,7 +7594,92 @@ void MainWindow::UpdatePostShaderText() {
 }
 #endif
 
+void MainWindow::Nx2AutoMapController() {
+    auto* controller =
+        QtCommon::system->HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
+    if (controller == nullptr || controller->IsConfiguring()) {
+        return;
+    }
+    const Common::ParamPackage current = controller->GetButtonParam(Settings::NativeButton::A);
+    const auto key = [](const Common::ParamPackage& p) {
+        return p.Get("guid", "") + ':' + std::to_string(p.Get("port", 0));
+    };
+    const std::string current_key = current.Has("guid") ? key(current) : std::string{};
+    // Controllers now, and which of them were not there at the last check. A controller that was
+    // just connected (turned on, switched from cable to its dongle, a stream's virtual pad) takes
+    // player 1: a wireless receiver stays connected while its pad runs on the cable, so "player 1's
+    // controller is gone" alone missed the switch back to the cable.
+    std::set<std::string> now;
+    std::optional<Common::ParamPackage> newest, any_other;
+    bool current_present = false;
+    for (const auto& device : input_subsystem->GetInputDevices()) {
+        if (device.Get("engine", "") != "sdl" || !device.Has("guid") || device.Has("guid2")) {
+            continue;
+        }
+        const std::string device_key = key(device);
+        now.insert(device_key);
+        if (device_key == current_key) {
+            current_present = true;
+            continue;
+        }
+        if (nx2_automap_seen && !nx2_automap_seen->contains(device_key)) {
+            newest = device;
+        }
+        if (!any_other) {
+            any_other = device;
+        }
+    }
+    nx2_automap_seen = std::move(now);
+    // A new controller, else any controller when player 1's own is absent
+    std::optional<Common::ParamPackage> candidate = newest;
+    if (!candidate && !current_present) {
+        candidate = any_other;
+    }
+    if (!candidate) {
+        return;
+    }
+    const auto buttons = input_subsystem->GetButtonMappingForDevice(*candidate);
+    if (buttons.empty()) {
+        return;
+    }
+    for (const auto& [index, param] : buttons) {
+        controller->SetButtonParam(index, param);
+    }
+    for (const auto& [index, param] : input_subsystem->GetAnalogMappingForDevice(*candidate)) {
+        controller->SetStickParam(index, param);
+    }
+    // EDEN_NX2_AUTOMAP_LAYOUT=xbox: A/B/X/Y by the Xbox letters (A at the bottom) instead of the
+    // Switch positions.
+    if (const char* layout = std::getenv("EDEN_NX2_AUTOMAP_LAYOUT");
+        layout != nullptr && std::string_view{layout} == "xbox") {
+        const auto swap = [controller](int first, int second) {
+            const auto a = controller->GetButtonParam(first);
+            controller->SetButtonParam(first, controller->GetButtonParam(second));
+            controller->SetButtonParam(second, a);
+        };
+        swap(Settings::NativeButton::A, Settings::NativeButton::B);
+        swap(Settings::NativeButton::X, Settings::NativeButton::Y);
+    }
+    controller->SaveCurrentConfig();
+    LOG_INFO(Frontend, "Player 1 mapped to {} (its controller was not connected)",
+             candidate->Get("display", "?"));
+}
+
 void MainWindow::UpdateFrameGenButton() {
+    // EDEN_NX2_FRAMEGEN_STATUS_FILE=<path>: keep the button's state in a file (an overlay such as
+    // MangoHud can show it in fullscreen, where the status bar is hidden). Written on changes only.
+    const auto write_status = qScopeGuard([this] {
+        static const char* const path = std::getenv("EDEN_NX2_FRAMEGEN_STATUS_FILE");
+        static QString last;
+        if (path == nullptr || frame_gen_status_text == last) {
+            return;
+        }
+        last = frame_gen_status_text;
+        QFile file(QString::fromLocal8Bit(path));
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            file.write(last.toUtf8() + '\n');
+        }
+    });
     const bool enabled = Settings::values.frame_gen.GetValue();
     frame_gen_status_action->setChecked(enabled);
     if (!enabled) {
